@@ -5,31 +5,51 @@ import os
 from typing import Optional, Union, List
 
 
+def _api_base_url():
+    return os.getenv("OPENAI_BASE_URL", "https://api.deepseek.com")
+
+
+def _reasoner_model():
+    return os.getenv("DEEPSEEK_REASONER_MODEL", "deepseek-reasoner")
+
+
+def _chat_model():
+    return os.getenv("DEEPSEEK_CHAT_MODEL", "deepseek-chat")
+
+
+def _reasoning_content(message):
+    if hasattr(message, "reasoning_content") and message.reasoning_content:
+        return message.reasoning_content
+    extra = getattr(message, "model_extra", None) or {}
+    return extra.get("reasoning_content")
+
+
 class deepseek_api_output(nn.Module):
     def __init__(self,api_key='',temperature=0.6,top_p=0.7):
         super(deepseek_api_output, self).__init__()
-        self.client = OpenAI(base_url=os.getenv("OPENAI_BASE_URL", "https://api2.aigcbest.top/v1"),api_key=api_key)
+        self.client = OpenAI(base_url=_api_base_url(), api_key=api_key)
         self.temperature = temperature
         self.top_p = top_p
     
     def forward(self, content):
         response = self.client.chat.completions.create(
-            model="deepseek-ai/DeepSeek-R1-0528",
+            model=_reasoner_model(),
             messages=[
                 {"role": "system", "content": "You are a helpful assistant"},
                 {"role": "user", "content": content},],stream=False,
                 temperature=self.temperature,
                 top_p=self.top_p,
                 max_tokens=16384,)
-        reasoning=response.choices[0].message.model_extra['reasoning_content']
-        answer=response.choices[0].message.content        
+        message = response.choices[0].message
+        reasoning = _reasoning_content(message)
+        answer = message.content
         return reasoning,answer
 
 class gpt4_api_output(nn.Module):
     def __init__(self, api_key='', temperature=0.6, top_p=0.7):
         super(gpt4_api_output, self).__init__()
         self.client = OpenAI(
-            base_url=os.getenv("OPENAI_BASE_URL", "https://api2.aigcbest.top/v1"),
+            base_url=_api_base_url(),
             api_key=api_key
         )
         self.temperature = temperature
@@ -37,7 +57,7 @@ class gpt4_api_output(nn.Module):
 
     def forward(self, content):
         response = self.client.chat.completions.create(
-            model="deepseek-ai/DeepSeek-V3.1",
+            model=_chat_model(),
             messages=[
                 {"role": "system", "content": "You are a helpful assistant."},
                 {"role": "user", "content": content},
@@ -55,7 +75,7 @@ class gpt4_api_output(nn.Module):
 class deepseek_multimodal_api_output(nn.Module):
     def __init__(self, api_key='', temperature=0.6, top_p=0.7):
         super(deepseek_multimodal_api_output, self).__init__()
-        self.client = OpenAI(base_url=os.getenv("OPENAI_BASE_URL", "https://api2.aigcbest.top/v1"), api_key=api_key)
+        self.client = OpenAI(base_url=_api_base_url(), api_key=api_key)
         self.temperature = temperature
         self.top_p = top_p
     
@@ -98,7 +118,7 @@ class deepseek_multimodal_api_output(nn.Module):
             user_message["content"] = content
         
         response = self.client.chat.completions.create(
-            model="gpt-5",
+            model=os.getenv("DEEPSEEK_MULTIMODAL_MODEL", _chat_model()),
             messages=[
                 {"role": "system", "content": "You are a helpful assistant"},
                 user_message

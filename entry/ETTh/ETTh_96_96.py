@@ -25,7 +25,7 @@ def run_task(i, attr):
 if __name__ == "__main__":
     # attrs = ['HUFL', 'HULL', 'MUFL', 'MULL', 'LUFL', 'LULL', 'OT']
     attrs = ['OT']
-    num_samples = 30
+    num_samples = int(os.getenv("MEMCAST_NUM_SAMPLES", "10"))
     tasks = [(i, attr) for attr in attrs for i in range(num_samples)]
 
     errors = []

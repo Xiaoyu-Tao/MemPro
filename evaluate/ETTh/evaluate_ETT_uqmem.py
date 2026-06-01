@@ -13,7 +13,7 @@ load_dotenv()
 
 from utils.metrics import MSE, MAE
 from utils.tools import visual
-from utils.api_ouput import gpt4_api_output
+from utils.api_ouput import deepseek_api_output
 from main.ETTh.ETTh_main_few_shot_reasoning import retrieve_similar_examples
 
 def parse_prediction_from_answer(answer_text):
@@ -24,10 +24,10 @@ def parse_prediction_from_answer(answer_text):
     pattern = r'<answer>(.*?)</answer>'
     match = re.search(pattern, answer_text, re.DOTALL | re.IGNORECASE)
 
-    if not match:
-        return dates, values
-
-    content = match.group(1).strip()
+    if match:
+        content = match.group(1).strip()
+    else:
+        content = str(answer_text or "").strip()
 
     if content.startswith("```"):
         content = re.sub(r'^```[^\n]*\n', '', content, count=1)
@@ -35,19 +35,31 @@ def parse_prediction_from_answer(answer_text):
         content = content.strip()
 
     lines = content.split('\n')
+    num_pat = r"[-+]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
 
     for line in lines:
         line = line.strip()
         if not line or line.startswith(('date', '<', '>')):  # 跳过表头与标签
             continue
 
-        # 尝试解析逗号分隔
+        # 兼容一整行纯数值序列: 1.0, 2.0, 3.0 ...
+        numbers = re.findall(num_pat, line.replace(",", " "))
+        if len(numbers) >= 3 and not re.search(r"\d{4}-\d{2}-\d{2}", line):
+            for num in numbers:
+                try:
+                    values.append(float(num.replace(",", "")))
+                    dates.append("")
+                except ValueError:
+                    continue
+            continue
+
+        # 尝试解析日期,数值。时间戳里也含冒号，所以取最后一个数值作为预测值。
         if ',' in line:
-            parts = [p.strip() for p in line.split(',')]
-            if len(parts) >= 2:
-                date_str, val_str = parts[0], parts[1]
-            else:
+            parts = [p.strip() for p in line.split(',') if p.strip()]
+            if len(parts) < 2:
                 continue
+            date_str = ",".join(parts[:-1])
+            val_str = parts[-1]
         else:
             # 尝试空格分隔格式
             parts = line.split()
@@ -60,7 +72,7 @@ def parse_prediction_from_answer(answer_text):
                 continue
 
         try:
-            value = float(val_str)
+            value = float(str(val_str).replace(",", ""))
             dates.append(date_str)
             values.append(value)
         except ValueError:
@@ -205,9 +217,12 @@ def _build_historical_examples(data_name, attr, look_back, pred_window):
         values = segment[target_col].values
         if len(values) == 0 or pd.isna(values).all():
             continue
+        summary_file = _summary_path(data_name, attr, look_back, pred_window, i)
         historical_examples.append({
             "data": values,
-            "index": i
+            "index": i,
+            "summary_file": summary_file,
+            "confidence": 0,
         })
     _historical_examples_cache[key] = historical_examples
     return historical_examples
@@ -301,12 +316,12 @@ def select_best_trajectory_with_llm(current_series, trajectories, reasonings, da
         blocks = _extract_distilled_blocks(summary)
         if blocks:
             distilled_blocks.extend(blocks[:2])
-    prompt = _build_llm_selection_prompt(distilled_blocks, reasonings)
-    api_key = os.environ.get('OPENAI_API_KEY', '')
+    prompt = _build_llm_selection_prompt(distilled_blocks, trajectories)
+    api_key = os.environ.get('DEEPSEEK_API_KEY') or os.environ.get('OPENAI_API_KEY', '')
     if not api_key:
-        print("Warning: OPENAI_API_KEY not set. Skipping LLM selection.")
+        print("Warning: DEEPSEEK_API_KEY/OPENAI_API_KEY not set. Skipping LLM selection.")
         return None, similar_meta, None
-    model = gpt4_api_output(api_key=api_key, temperature=0.2, top_p=0.7)
+    model = deepseek_api_output(api_key=api_key, temperature=0.2, top_p=0.7)
     try:
         _, answer = model(prompt)
     except Exception as e:
@@ -560,7 +575,10 @@ def load_ground_truth(data_name, attr, look_back, pred_window, number):
 
 def evaluate_single_result(result_file, data_name, attr, look_back, pred_window, i):
     """
-    评估单个结果文件，对文件内的多条轨迹打分，选取最佳轨迹与真实值比较
+    评估单个 result_uq 文件，对文件内候选轨迹打分：
+      - 最高启发式分数 > 0.8 时直接使用 heuristic 选择
+      - 否则调用 LLM 基于 distilled memory 辅助选择
+      - LLM 不可用或解析失败时回退 heuristic
     
     Args:
         result_file: 结果JSON文件路径
@@ -589,26 +607,29 @@ def evaluate_single_result(result_file, data_name, attr, look_back, pred_window,
     all_pred_values = []
     all_reasonings = []
     valid_sample_indices = []
+    valid_items = []
     
     for item in results:
         index = item['index']
         answer = item.get('answer', '')
         reasoning = item.get('reasoning', '')
-        
-        # 解析预测值
-        if isinstance(answer, (dict, list)):
-            answer_text = str(answer)
-        elif answer is None:
-            # print(f"Warning: answer is None for index {index}")
-            answer_text = ""
-        else:
-            answer_text = str(answer)
-            
-        try:
-            pred_dates, pred_values = parse_prediction_from_answer(answer_text)
-        except Exception as e:
-            print(f"Error parsing answer for index {index}: {e}")
-            pred_dates, pred_values = [], []
+
+        pred_values = item.get("parsed_prediction")
+        pred_dates = []
+        if not isinstance(pred_values, list) or len(pred_values) == 0:
+            # 解析预测值
+            if isinstance(answer, (dict, list)):
+                answer_text = str(answer)
+            elif answer is None:
+                answer_text = ""
+            else:
+                answer_text = str(answer)
+
+            try:
+                pred_dates, pred_values = parse_prediction_from_answer(answer_text)
+            except Exception as e:
+                print(f"Error parsing answer for index {index}: {e}")
+                pred_dates, pred_values = [], []
             
         # 转换为float列表
         numeric_values = []
@@ -618,9 +639,20 @@ def evaluate_single_result(result_file, data_name, attr, look_back, pred_window,
             except (ValueError, TypeError):
                 numeric_values.append(np.nan)
         
+        if len(numeric_values) < pred_window:
+            print(
+                f"  Segment {i} trajectory {index}: incomplete prediction "
+                f"({len(numeric_values)}/{pred_window}), skipping."
+            )
+            continue
+
         if len(numeric_values) > 0:
             all_pred_values.append(numeric_values)
+            all_reasonings.append(reasoning)
             valid_sample_indices.append(index)
+            item_copy = dict(item)
+            item_copy['parsed_prediction'] = numeric_values
+            valid_items.append(item_copy)
 
     if not all_pred_values:
         print(f"⚠️  Warning: Segment {i} - No valid predictions found.")
@@ -638,12 +670,9 @@ def evaluate_single_result(result_file, data_name, attr, look_back, pred_window,
         except (ValueError, TypeError):
             true_numeric.append(np.nan)
             
-    # 3. 对齐长度并计算均值
-    # 找出所有预测和真实值的最小长度，确保对齐
-    min_len = len(true_numeric)
-    for p in all_pred_values:
-        if len(p) < min_len:
-            min_len = len(p)
+    # 3. 对齐长度并计算均值。这里只接受完整预测，避免 1 个点或 93 个点被算入 96 步指标。
+   
+    min_len = min(len(true_numeric), pred_window)
             
     if min_len == 0:
         print(f"⚠️  Warning: Segment {i} - Effective length is 0.")
@@ -694,12 +723,11 @@ def evaluate_single_result(result_file, data_name, attr, look_back, pred_window,
         print(f"⚠️  Warning: Segment {i} - no valid scores")
         return []
 
-    # Check if any trajectory has a high heuristic score
-    max_heuristic_score = np.nanmax(scores)
     llm_best_idx = None
     llm_similar_examples = []
     llm_answer = None
 
+    max_heuristic_score = np.nanmax(scores)
     if max_heuristic_score > 0.8:
         print(f"  Segment {i}: Max heuristic score {max_heuristic_score:.4f} > 0.8. Using heuristic selection.")
         best_idx = int(np.nanargmax(scores))
@@ -713,7 +741,7 @@ def evaluate_single_result(result_file, data_name, attr, look_back, pred_window,
             attr,
             look_back,
             pred_window,
-            top_k=3
+            top_k=3,
         )
         if llm_best_idx is not None and 0 <= llm_best_idx < len(aligned_preds):
             best_idx = int(llm_best_idx)
@@ -791,6 +819,30 @@ def evaluate_single_result(result_file, data_name, attr, look_back, pred_window,
     figure_rel_path = os.path.relpath(figure_path, start=output_root)
     pdf_rel_path = os.path.relpath(pdf_path, start=output_root) if pdf_path else None
 
+    best_dir = os.path.join(output_root, 'result_best', data_name)
+    os.makedirs(best_dir, exist_ok=True)
+    best_result_path = os.path.join(
+        best_dir,
+        f'result_{attr}_{data_name}_{look_back}_{pred_window}_{i}.json'
+    )
+    if best_idx < len(valid_items):
+        best_entry = dict(valid_items[best_idx])
+    else:
+        best_entry = {
+            'index': None,
+            'method': None,
+            'temperature': None,
+            'reasoning': None,
+            'answer': None,
+            'parsed_prediction': [],
+        }
+    best_entry['selection_method'] = selection_method
+    best_entry['llm_answer'] = llm_answer
+    best_entry['llm_similar_examples'] = llm_similar_examples
+    best_entry['selected_score'] = selected_score
+    with open(best_result_path, 'w') as f:
+        json.dump([best_entry], f, indent=4)
+
     # 构造结果
     result_entry = {
         'index': i, # 使用 segment index 作为标识
@@ -846,8 +898,7 @@ def evaluate_all_results(result_dir, data_name, look_back=96, pred_window=96):
     Returns:
         所有评估结果的汇总
     """
-    attrs = ['OT']
-    
+    attrs = ['daily streamflow discharge']
     all_evaluations = {}
     
     # 按属性分组，收集所有片段的结果
@@ -858,17 +909,20 @@ def evaluate_all_results(result_dir, data_name, look_back=96, pred_window=96):
         
         attr_all_results = []  # 收集该属性的所有结果
         
-        # 遍历所有片段
-        for i in range(30):
+        # 遍历测试片段。默认只评估少量样本，避免调试阶段额外 API/时间成本。
+        num_samples = int(os.getenv("MEMCAST_NUM_SAMPLES", "30"))
+        for i in range(num_samples):
             segment_index = i + 401
             result_file = os.path.join(result_dir, f'result_{attr}_{data_name}_{look_back}_{pred_window}_{segment_index}.json')
             
             if os.path.exists(result_file):
-                print(f"  Processing segment {segment_index}...")
-                eval_results = evaluate_single_result(result_file, data_name, attr, look_back, pred_window, segment_index)
+                print(f"  Processing segment {segment_index} from result_uq...")
+                eval_results = evaluate_single_result(
+                    result_file, data_name, attr, look_back, pred_window, segment_index
+                )
                 attr_all_results.extend(eval_results)
             else:
-                print(f"  Segment {segment_index} not found, skipping...")
+                print(f"  Segment {segment_index} result_uq not found, skipping...")
         
         # 计算该属性的汇总指标
         valid_results = [r for r in attr_all_results if r['mse'] is not None]
@@ -945,7 +999,7 @@ def print_summary(all_evaluations):
 
 if __name__ == "__main__":
     # 评估ETTh1数据集的结果
-    data_name = 'ETTh1'
+    data_name = 'mopex'
     # for i in [7]:
     #     result_dir = f'/data/songliv/TS/TimeReasoner/output_{i}/result/{data_name}'
     #     output_file = f'/data/songliv/TS/TimeReasoner/output_{i}/evaluation_results.json'
@@ -961,7 +1015,7 @@ if __name__ == "__main__":
     print_summary(all_evaluations)
     
     # 保存评估结果
-    # os.makedirs(os.path.dirname(output_file), exist_ok=True)
+    os.makedirs(os.path.dirname(output_file), exist_ok=True)
     
     with open(output_file, 'w') as f:
         # 转换numpy类型为python原生类型以便JSON序列化
@@ -999,4 +1053,3 @@ if __name__ == "__main__":
         json.dump(serializable_results, f, indent=2)
     
     print(f"✅ Evaluation results saved to: {output_file}")
-

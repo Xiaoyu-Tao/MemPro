@@ -7,7 +7,7 @@ import os
 from dotenv import load_dotenv
 load_dotenv()
 
-data_name = 'NP'
+data_name = 'PJM'
 look_back, pred_window = 168, 24
 api_key = os.getenv("OPENAI_API_KEY")
 max_workers = 5    # 并发线程数
@@ -19,7 +19,8 @@ def run_task(i, attr):
         data_name, attr, look_back, pred_window, i, api_key=api_key,
         temperature=0.6,
         top_p=0.7,
-        use_summary=True
+        use_summary=True,
+        _vision_analysis=True
     )
     # print(f"Done:  {attr}-{i}")
 
@@ -38,7 +39,7 @@ if __name__ == "__main__":
     # last_n = 30
     # start_boundary = max(sample_count - last_n, 0)
     # tasks = [(i, attr) for attr in attrs for i in range(start_boundary, sample_count)]
-    num_samples=30
+    num_samples=120
     tasks = [(i, attr) for attr in attrs for i in range(0, num_samples)]
 
     errors = []

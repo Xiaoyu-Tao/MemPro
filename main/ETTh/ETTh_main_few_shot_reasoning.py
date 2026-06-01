@@ -11,23 +11,52 @@ import warnings
 import shutil
 from utils.api_ouput import deepseek_api_output
 from utils.api_ouput import gpt4_api_output
+from utils.agentic_evidence import build_agentic_evidence_payload, build_reflection_evidence_payload
 from utils.metrics import MSE, MAE
 from main.ETTh.ETTh_main_summary import analyze_memory_reasoning
 
 debug=0
 REFLECT=0
 
+
+# meaning_dict = {
+#     'HUFL': 'High Useful Load (high-frequency component of useful electrical load)',
+#     'HULL': 'High UnUseful Load (high-frequency component of non-useful electrical load)',
+#     'MUFL': 'Medium Useful Load (medium-frequency component of useful electrical load)',
+#     'MULL': 'Medium UnUseful Load (medium-frequency component of non-useful electrical load)',
+#     'LUFL': 'Low Useful Load (low-frequency component of useful electrical load)',
+#     'LULL': 'Low UnUseful Load (low-frequency component of non-useful electrical load)',
+#     'OT': 'Oil Temperature (transformer oil temperature, prediction target)',
+#     'tmax': 'Daily maximum temperature',
+#     'tmin': 'Daily minimum temperature'
+# }#ETT
+
+
+# meaning_dict = {
+#     'direct_radiation': 'Direct Radiation (incoming direct solar irradiance that may reflect clear-sky conditions, W/m²)',
+#     'wind_direction_80m': 'Wind Direction at 80m (direction of the wind flow at turbine-relevant height, degrees)',
+#     'wind_speed_80m': 'Wind Speed at 80m (wind speed at turbine-relevant height, primary driver of wind power generation, m/s)',
+#     'temperature_2m': 'Air Temperature at 2m (near-surface ambient temperature that may influence air density and wind power output, °C)',
+#     'relative_humidity_2m': 'Relative Humidity at 2m (near-surface moisture level that may indicate weather regime changes, %)',
+#     'precipitation': 'Precipitation (rainfall amount associated with weather fronts and changing wind conditions, mm)',
+#     'real_power': 'Real Power (observed windy power generation, prediction target, kW)'
+# }#windy_power  
+
+# meaning_dict = {
+#     'direct_radiation': 'Direct Radiation (incoming direct solar irradiance, primary driver of photovoltaic generation, W/m²)',
+#     'wind_direction_80m': 'Wind Direction at 80m (meteorological wind direction that may indicate changing weather systems, degrees)',
+#     'wind_speed_80m': 'Wind Speed at 80m (upper-level wind speed that may affect cloud movement and panel cooling, m/s)',
+#     'temperature_2m': 'Air Temperature at 2m (near-surface ambient temperature that can influence photovoltaic efficiency, °C)',
+#     'relative_humidity_2m': 'Relative Humidity at 2m (near-surface moisture level that may relate to cloudiness or atmospheric attenuation, %)',
+#     'precipitation': 'Precipitation (rainfall amount that may reduce solar irradiance and power output, mm)',
+#     'OT': 'Real Power (observed sunny photovoltaic power generation, prediction target, kW)'
+# }#sunny_power
+
 meaning_dict = {
-    'HUFL': 'High Useful Load (high-frequency component of useful electrical load)',
-    'HULL': 'High UnUseful Load (high-frequency component of non-useful electrical load)',
-    'MUFL': 'Medium Useful Load (medium-frequency component of useful electrical load)',
-    'MULL': 'Medium UnUseful Load (medium-frequency component of non-useful electrical load)',
-    'LUFL': 'Low Useful Load (low-frequency component of useful electrical load)',
-    'LULL': 'Low UnUseful Load (low-frequency component of non-useful electrical load)',
-    'OT': 'Oil Temperature (transformer oil temperature, prediction target)',
-    'tmax': 'Daily maximum temperature',
-    'tmin': 'Daily minimum temperature'
-}
+    'mean areal precipitation': 'Meteorological Variable: Mean areal precipitation',
+    'climatic potential evaporation': 'Meteorological Variable: Climatic potential evaporation',
+    'daily streamflow discharge': 'Streamflow Discharge (prediction target)'
+}#MOPEX
 
 
 def extract_time_series_features(series):
@@ -309,24 +338,40 @@ def get_result(text):
     """
     从模型输出中提取数值结果
     """
+    if not text or not str(text).strip():
+        return []
+    raw = str(text)
     res_list = []
-    pattern = r"```([\s\S]*?)```"
-    match = re.search(pattern, text)
-    if match is None:
-        pattern = r"\|.*\|" 
-        text_list = re.findall(pattern, text)
-    else:
-        text = match.group(1).strip()
-        text_list = text.split('\n')
-    
-    for _, item in enumerate(text_list):
-        item = item.strip()
+    num_pat = r"[-+]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
+
+    match = re.search(r"<answer>(.*?)</answer>", raw, re.DOTALL | re.IGNORECASE)
+    block = match.group(1) if match else raw
+    code = re.search(r"```(?:[a-zA-Z]+)?\s*([\s\S]*?)(?:```|$)", block)
+    content = code.group(1).strip() if code else block.strip()
+
+    for line in content.splitlines():
+        item = line.strip()
+        if not item or item.lower().startswith("date") or item.startswith(("<", ">")):
+            continue
+
+        # One-line numeric sequence: 1.0, 2.0, ...
+        numbers = re.findall(num_pat, item.replace(",", " "))
+        if len(numbers) >= 3 and not re.search(r"\d{4}-\d{2}-\d{2}", item):
+            for number in numbers:
+                try:
+                    res_list.append(float(number.replace(",", "")))
+                except ValueError:
+                    pass
+            continue
+
         if item.endswith('|'):
             item = item.rstrip('|').strip()
-        match = re.search(r'(-?\d+\.\d+|-?\d+)$', item)
+        match = re.search(num_pat + r"\s*$", item)
         if match:
-            number = float(match.group(0))
-            res_list.append(number)
+            try:
+                res_list.append(float(match.group(0).replace(",", "")))
+            except ValueError:
+                pass
     return res_list
 
 
@@ -576,15 +621,22 @@ def _quick_quality_check(answer_text, pred_window, historical_values, volatility
     return True, "QC passed: forecast format and length look good.", parsed, metrics
 
 
-def _run_with_reflection(model, prompt, pred_window, historical_values):
-    while True:
+def _run_with_reflection(model, prompt, pred_window, historical_values, reflection_evidence_builder=None):
+    max_api_retries = int(os.getenv("MEMCAST_API_MAX_RETRIES", "2"))
+    for attempt in range(1, max_api_retries + 1):
         try:
             reasoning, result = model(prompt)
             break
         except Exception as e:
+            if _is_auth_error(e):
+                raise RuntimeError(
+                    "API authentication failed. Check OPENAI_API_KEY and OPENAI_BASE_URL."
+                ) from e
             print(f"Error: {e}")
             reasoning = 'Error'
             result = 'Error'
+            if attempt >= max_api_retries:
+                raise
             time.sleep(1)
 
     if int(REFLECT) != 1:
@@ -594,16 +646,199 @@ def _run_with_reflection(model, prompt, pred_window, historical_values):
     if passed:
         return reasoning, result
 
-    retry_prompt = prompt + _build_reflection_block(feedback)
-    while True:
+    evidence_block = ""
+    if reflection_evidence_builder is not None:
+        try:
+            evidence_block = reflection_evidence_builder(feedback) or ""
+        except Exception as exc:
+            print(f"Warning: failed to build reflection evidence: {exc}")
+            evidence_block = ""
+    retry_prompt = prompt + evidence_block + _build_reflection_block(feedback)
+    for attempt in range(1, max_api_retries + 1):
         try:
             retry_reasoning, retry_result = model(retry_prompt)
             return retry_reasoning, retry_result
         except Exception as e:
+            if _is_auth_error(e):
+                raise RuntimeError(
+                    "API authentication failed during reflection. Check OPENAI_API_KEY and OPENAI_BASE_URL."
+                ) from e
             print(f"Error: {e}")
             retry_reasoning = 'Error'
             retry_result = 'Error'
+            if attempt >= max_api_retries:
+                raise
             time.sleep(1)
+
+
+def _call_model_with_retries(model, prompt, context):
+    max_api_retries = int(os.getenv("MEMCAST_API_MAX_RETRIES", "2"))
+    reasoning = "Error"
+    result = "Error"
+    for attempt in range(1, max_api_retries + 1):
+        try:
+            return model(prompt)
+        except Exception as e:
+            if _is_auth_error(e):
+                raise RuntimeError(
+                    f"API authentication failed during {context}. Check OPENAI_API_KEY and OPENAI_BASE_URL."
+                ) from e
+            print(f"Error during {context}: {e}")
+            if attempt >= max_api_retries:
+                raise
+            time.sleep(1)
+    return reasoning, result
+
+
+def _format_agentic_step(step):
+    evidence = step.get("refined_evidence") or []
+    lines = [
+        f"Stage: {step.get('stage')}",
+        f"Query type: {step.get('evidence_type')}",
+        f"Intermediate uncertainty: {step.get('intermediate_uncertainty')}",
+        f"Evidence query: {step.get('evidence_query')}",
+        "Retrieved evidence:",
+    ]
+    for idx, item in enumerate(evidence, start=1):
+        lines.append(f"{idx}. {item}")
+    lines.append(f"Intermediate judgment to apply: {step.get('intermediate_judgment')}")
+    return "\n".join(lines)
+
+
+def _merge_agentic_steps(round_num, stage, query_type, steps):
+    evidence_query = []
+    retrieved_evidence = []
+    uncertainty = []
+    judgments = []
+    for step in steps:
+        if step.get("evidence_query"):
+            evidence_query.append(step.get("evidence_query"))
+        retrieved_evidence.extend(step.get("refined_evidence") or [])
+        if step.get("intermediate_uncertainty"):
+            uncertainty.append(step.get("intermediate_uncertainty"))
+        if step.get("intermediate_judgment"):
+            judgments.append(step.get("intermediate_judgment"))
+    return {
+        "round": round_num,
+        "stage": stage,
+        "query_type": query_type,
+        "evidence_query": " | ".join(evidence_query),
+        "retrieved_evidence": retrieved_evidence,
+        "intermediate_uncertainty": " | ".join(uncertainty),
+        "intermediate_judgment": " | ".join(judgments),
+    }
+
+
+def _build_agentic_rounds(evidence_payload):
+    steps = evidence_payload.get("steps") or []
+    pattern_steps = [s for s in steps if s.get("evidence_type") == "pattern"]
+    wisdom_failure_steps = [
+        s for s in steps if s.get("evidence_type") in {"wisdom", "failure"}
+    ]
+    law_steps = [s for s in steps if s.get("evidence_type") == "law"]
+    return [
+        _merge_agentic_steps(1, "diagnose_pattern", "pattern", pattern_steps),
+        _merge_agentic_steps(2, "form_hypothesis_and_detect_risk", "wisdom_failure", wisdom_failure_steps),
+        _merge_agentic_steps(3, "verify_constraints", "law", law_steps),
+    ]
+
+
+def _round_reasoning_text(reasoning, response):
+    parts = []
+    if reasoning and reasoning != "Error":
+        parts.append(str(reasoning).strip())
+    if response and response != "Error":
+        parts.append(str(response).strip())
+    return "\n".join(p for p in parts if p).strip() or "Error"
+
+
+def _build_round_prompt(base_prompt, round_info, previous_rounds, pred_window, final_round=False):
+    previous_text = ""
+    if previous_rounds:
+        previous_text = "\n\n### Previous Agentic Reasoning Rounds\n"
+        for item in previous_rounds:
+            previous_text += (
+                f"Round {item['round']} ({item['stage']}):\n"
+                f"{item.get('reasoning', '')}\n\n"
+            )
+
+    evidence_lines = [
+        f"Stage: {round_info['stage']}",
+        f"Query type: {round_info['query_type']}",
+        f"Evidence query: {round_info.get('evidence_query', '')}",
+        f"Intermediate uncertainty: {round_info.get('intermediate_uncertainty', '')}",
+        "Retrieved evidence:",
+    ]
+    for idx, item in enumerate(round_info.get("retrieved_evidence") or [], start=1):
+        evidence_lines.append(f"{idx}. {item}")
+    evidence_lines.append(f"Intermediate judgment to apply: {round_info.get('intermediate_judgment', '')}")
+    evidence_block = "\n".join(evidence_lines)
+
+    if final_round:
+        instruction = f"""
+### Agentic Reasoning Round {round_info['round']}: {round_info['stage']}
+Use this final constraint evidence together with the previous rounds to produce the final forecast.
+Now the final-answer instruction in the base task applies.
+First write a concise reasoning update for this round. Then output the final forecast.
+The final <answer> block must contain exactly {pred_window} numeric forecast values.
+Do not output fewer or more than {pred_window} values.
+"""
+    else:
+        instruction = f"""
+### Agentic Reasoning Round {round_info['round']}: {round_info['stage']}
+Use only this round's retrieved evidence and the historical examples to update the intermediate reasoning.
+This round instruction overrides any final-answer instruction in the base task.
+Do not output the final <answer> block in this round.
+Return a concise intermediate reasoning note only.
+"""
+
+    return (
+        base_prompt
+        + previous_text
+        + "\n\n### Retrieved Evidence For This Round\n"
+        + evidence_block
+        + "\n"
+        + instruction
+    )
+
+
+def _run_agentic_reasoning_rounds(model, base_prompt, evidence_payload, pred_window):
+    round_infos = _build_agentic_rounds(evidence_payload)
+    completed_rounds = []
+    final_reasoning = "Error"
+    final_answer = "Error"
+    for round_info in round_infos:
+        final_round = round_info["round"] == len(round_infos)
+        round_prompt = _build_round_prompt(
+            base_prompt=base_prompt,
+            round_info=round_info,
+            previous_rounds=completed_rounds,
+            pred_window=pred_window,
+            final_round=final_round,
+        )
+        reasoning, response = _call_model_with_retries(
+            model,
+            round_prompt,
+            context=f"agentic round {round_info['round']} ({round_info['stage']})",
+        )
+        round_record = dict(round_info)
+        round_record["reasoning"] = _round_reasoning_text(reasoning, response)
+        round_record["model_reasoning"] = reasoning
+        round_record["model_response"] = response
+        completed_rounds.append(round_record)
+        if final_round:
+            final_reasoning = reasoning
+            final_answer = response
+    combined_reasoning = "\n\n".join(
+        f"Round {item['round']} - {item['stage']}:\n{item.get('reasoning', '')}"
+        for item in completed_rounds
+    )
+    return combined_reasoning or final_reasoning, final_answer, completed_rounds
+
+
+def _is_auth_error(exc):
+    text = str(exc).lower()
+    return "401" in text or "invalid token" in text or "authentication" in text
 
 
 def retrieve_similar_examples(current_data, historical_examples, top_k=5):
@@ -1109,7 +1344,6 @@ def ETTh_main_few_shot_reasoning(data_name, attr, look_back, pred_window, number
     """
 
     result_dir_uq = f'results/ETTh/result_uq/{data_name}'
-    result_dir_best = f'results/ETTh/result_best/{data_name}'
     
     # 加载数据
     data_dir = './datasets/' + data_name + '.csv'
@@ -1129,11 +1363,6 @@ def ETTh_main_few_shot_reasoning(data_name, attr, look_back, pred_window, number
     max_trainvalid_samples = len(starts)
     saved_number = max_trainvalid_samples + number
 
-    result_file_best = f'{result_dir_best}/result_{attr}_{data_name}_{look_back}_{pred_window}_{saved_number}.json'
-    if os.path.exists(result_file_best):
-        print(f"Existing result found at {result_file_best}. Skipping.")
-        return
-    
     # 取测试集的部分
     start_idx = int(len(data) * 0.8) - look_back
     if start_idx < 0:
@@ -1145,17 +1374,22 @@ def ETTh_main_few_shot_reasoning(data_name, attr, look_back, pred_window, number
     
     # 获取所有三个变量的列名映射（原始名称 -> 实际列名）
     all_attrs_dict = {
-        'HUFL': 'HUFL',
-        'HULL': 'HULL',
-        'MUFL': 'MUFL',
-        'MULL': 'MULL',
-        'LUFL': 'LUFL',
-        'LULL': 'LULL',
-        'OT': 'OT',
-        'tmax': 'tmax',
-        'tmin': 'tmin'
-    }
-    
+        'direct_radiation': 'direct_radiation',
+        'wind_direction_80m': 'wind_direction_80m',
+        'wind_speed_80m': 'wind_speed_80m',
+       'temperature_2m': 'temperature_2m',
+       'relative_humidity_2m': 'relative_humidity_2m',
+        'real_power': 'real_power',
+        'precipitation': 'precipitation',
+    }#power
+
+    # 获取所有三个变量的列名映射（原始名称 -> 实际列名）
+    all_attrs_dict = {
+        'mean areal precipitation': 'mean areal precipitation',
+        'climatic potential evaporation': 'climatic potential evaporation',
+        'daily streamflow discharge': 'daily streamflow discharge',
+    }#mopex
+
     # 检查并修正列名映射
     for key, value in all_attrs_dict.items():
         if value not in data.columns:
@@ -1177,8 +1411,14 @@ def ETTh_main_few_shot_reasoning(data_name, attr, look_back, pred_window, number
         attr_col = attr
         
     image_path = f'./Memory/visual/image/ETTh/{data_name}/test/{data_name}_visualization_{number:03d}.png'
+    if os.getenv("MEMCAST_ALLOW_MEMORY_VISUAL_FALLBACK", "0") == "1" and not os.path.exists(image_path):
+        memory_image_path = f'./Memory/visual/image/ETTh/{data_name}/memory/{data_name}_visualization_{number:03d}.png'
+        if os.path.exists(memory_image_path):
+            image_path = memory_image_path
     meta_path = image_path.replace('.png', '.json')
     selected_covs = []
+
+
     if os.path.exists(meta_path):
         try:
             with open(meta_path, 'r') as f:
@@ -1189,13 +1429,13 @@ def ETTh_main_few_shot_reasoning(data_name, attr, look_back, pred_window, number
         except:
             selected_covs = []
     if not selected_covs:
-        fallback = [k for k in ['HUFL', 'HULL', 'MUFL', 'MULL', 'LUFL', 'LULL'] if k in data.columns and k != original_attr]
+        fallback = [k for k in ['mean areal precipitation', 'climatic potential evaporation', 'daily streamflow discharge'] if k in data.columns and k != original_attr]
         selected_covs = fallback[:2] if fallback else []
         
     # 强制添加温度协变量
-    for temp_cov in ['tmax', 'tmin']:
-        if temp_cov in data.columns and temp_cov not in selected_covs:
-            selected_covs.append(temp_cov)
+    # for temp_cov in ['tmax', 'tmin']:
+    #     if temp_cov in data.columns and temp_cov not in selected_covs:
+    #         selected_covs.append(temp_cov)
             
     covariates = {k: all_attrs_dict.get(k, k) for k in selected_covs if all_attrs_dict.get(k, k) in data.columns}
         
@@ -1268,8 +1508,14 @@ def ETTh_main_few_shot_reasoning(data_name, attr, look_back, pred_window, number
     if _vision_analysis:
         # 尝试加载视觉分析的推理结果（如果存在）
         vision_analysis = None
-        vision_result_path_etth = f'Memory/visual/analysis/ETTh/{data_name}/test/result_{attr}_{data_name}_{look_back}_{pred_window}_{number}.json'
-        chosen_vision_path = vision_result_path_etth
+        vision_path_candidates = [
+            f'Memory/visual/analysis/ETTh/{data_name}/test/result_{attr}_{data_name}_{look_back}_{pred_window}_{number}.json',
+        ]
+        if os.getenv("MEMCAST_ALLOW_MEMORY_VISUAL_FALLBACK", "0") == "1":
+            vision_path_candidates.append(
+                f'Memory/visual/analysis/ETTh/{data_name}/memory/result_{attr}_{data_name}_{look_back}_{pred_window}_{number}.json'
+            )
+        chosen_vision_path = next((path for path in vision_path_candidates if os.path.exists(path)), vision_path_candidates[0])
         if os.path.exists(chosen_vision_path):
             try:
                 with open(chosen_vision_path, 'r') as f:
@@ -1512,14 +1758,15 @@ def ETTh_main_few_shot_reasoning(data_name, attr, look_back, pred_window, number
     base_prompt += f' Please provide the complete forecast for the next {pred_window} hours, remember to give me the complete data. '
     base_prompt += 'You must provide the complete data.You mustn\'t omit any content.'
     base_prompt += 'You are not allowed to train any model or call/use any other model, tool, or external resource. You must rely only on your own internal knowledge and logical reasoning to produce the forecast'
+    base_prompt += f' Your final answer must contain exactly {pred_window} numeric forecast values, one value for each future recorded hour. Do not output fewer or more than {pred_window} values.'
     base_prompt +='And your final answer must follow the format'
-    base_prompt +="""
+    base_prompt +=f"""
     <answer>
         \n```\n
-        ...
+        exactly {pred_window} numeric forecast values
         \n```\n
         </answer>
-    Please obey the format strictly. And you must give me the complete answer.
+    Please obey the format strictly. You must give exactly {pred_window} forecast values in the answer block.
     """
     
     # 4. 构造few-shot提示并执行推理
@@ -1538,7 +1785,6 @@ def ETTh_main_few_shot_reasoning(data_name, attr, look_back, pred_window, number
     
     answer = []
     os.makedirs(result_dir_uq, exist_ok=True)
-    os.makedirs(result_dir_best, exist_ok=True)
     result_file_uq = f'{result_dir_uq}/result_{attr}_{data_name}_{look_back}_{pred_window}_{saved_number}.json'
     
     existing_pairs = set()
@@ -1549,7 +1795,10 @@ def ETTh_main_few_shot_reasoning(data_name, attr, look_back, pred_window, number
         except Exception as e:
             print(f"Warning: Failed to load existing result file: {e}")
             answer = []
-    answer = [item for item in answer if item.get('method') != 'ensemble']
+    answer = [
+        item for item in answer
+        if item.get('method') != 'ensemble' and item.get('agentic_reasoning_rounds')
+    ]
     for item in answer:
         method = item.get('method')
         temp = item.get('temperature')
@@ -1569,12 +1818,23 @@ def ETTh_main_few_shot_reasoning(data_name, attr, look_back, pred_window, number
         print(f"Constructing prompt for method: {method_name}")
         few_shot_prompt = construct_few_shot_prompt(base_prompt, examples, 
                                                 num_examples=num_few_shot_examples,use_summary=use_summary,attr=attr,data_name=data_name,look_back=look_back,pred_window=pred_window)
+        agentic_evidence_payload = build_agentic_evidence_payload(
+            domain="ETTh",
+            data_name=data_name,
+            attr=attr,
+            look_back=look_back,
+            pred_window=pred_window,
+            current_values=current_values,
+            retrieved_examples=examples,
+        )
         
         # Save prompt
         prompt_dir = f'Memory/predictions/ETTh/prompt/{data_name}'
         os.makedirs(prompt_dir, exist_ok=True)
         with open(f'{prompt_dir}/prompt_{attr}_{data_name}_{look_back}_{pred_window}_{saved_number}_{method_name}.txt', 'w') as f: 
             f.write(few_shot_prompt)
+            f.write("\n\n### Agentic Evidence Plan\n")
+            f.write(agentic_evidence_payload.get("block", ""))
         
         for temp in temps:
             if (str(method_name), float(temp)) in existing_pairs:
@@ -1584,11 +1844,15 @@ def ETTh_main_few_shot_reasoning(data_name, attr, look_back, pred_window, number
             print(f"Trajectory {trajectory_count}/4: Method={method_name}, Temp={temp}")
             
             model = deepseek_api_output(api_key=api_key, temperature=temp, top_p=top_p)
-            reasoning, result = _run_with_reflection(
+            agentic_evidence_trace = {
+                "initial": agentic_evidence_payload,
+                "reflection": None,
+            }
+            reasoning, result, agentic_reasoning_rounds = _run_agentic_reasoning_rounds(
                 model=model,
-                prompt=few_shot_prompt,
+                base_prompt=few_shot_prompt,
+                evidence_payload=agentic_evidence_payload,
                 pred_window=pred_window,
-                historical_values=current_values,
             )
             
             # Parse result
@@ -1603,6 +1867,8 @@ def ETTh_main_few_shot_reasoning(data_name, attr, look_back, pred_window, number
                 'reasoning': reasoning,
                 'answer': result,
                 'parsed_prediction': pred_values,
+                'agentic_evidence_trace': agentic_evidence_trace,
+                'agentic_reasoning_rounds': agentic_reasoning_rounds,
                 'similar_examples_used': [
                     {
                         'index': ex['index'],
@@ -1614,51 +1880,6 @@ def ETTh_main_few_shot_reasoning(data_name, attr, look_back, pred_window, number
     with open(result_file_uq, 'w') as f:
         json.dump(answer, f, indent=4)
     print(f"Saved trajectories to {result_file_uq}")
-
-    trajectory_items = [item for item in answer if item.get('method') != 'ensemble']
-    trajectory_values = []
-    for item in trajectory_items:
-        values = item.get('parsed_prediction')
-        if isinstance(values, list) and len(values) > 0:
-            trajectory_values.append(values)
-        else:
-            trajectory_values.append([])
-    best_idx, similar_meta, llm_answer = select_best_trajectory_with_llm(
-        current_values,
-        historical_examples,
-        trajectory_values,
-        api_key,
-        data_name,
-        attr,
-        look_back,
-        pred_window
-    )
-    if best_idx is None:
-        best_idx = 0 if trajectory_items else None
-        selection_method = "fallback"
-    else:
-        selection_method = "llm"
-    best_entry = None
-    if best_idx is not None and 0 <= best_idx < len(trajectory_items):
-        best_entry = dict(trajectory_items[best_idx])
-        best_entry['selection_method'] = selection_method
-        best_entry['llm_answer'] = llm_answer
-        best_entry['llm_similar_examples'] = similar_meta
-    else:
-        best_entry = {
-            'index': None,
-            'method': None,
-            'temperature': None,
-            'reasoning': None,
-            'answer': None,
-            'parsed_prediction': [],
-            'selection_method': selection_method,
-            'llm_answer': llm_answer,
-            'llm_similar_examples': similar_meta
-        }
-
-    with open(result_file_best, 'w') as f:
-        json.dump([best_entry], f, indent=4)
 
     # Analyze and add to dynamic memory
     print("Step 4: Analyzing memory reasoning and updating dynamic memory...")

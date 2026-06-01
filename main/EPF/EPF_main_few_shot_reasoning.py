@@ -10,18 +10,36 @@ import random
 import warnings
 from utils.api_ouput import deepseek_api_output
 from utils.api_ouput import gpt4_api_output
+from utils.agentic_evidence import build_agentic_evidence_payload, build_reflection_evidence_payload
 from utils.metrics import MSE, MAE
-from main.EPF.EPF_main_summary import _increase_entry_confidence
+from main.EPF.EPF_main_summary import analyze_memory_reasoning
 
 debug=0
-REFLECT=1
+REFLECT=0
+
+# meaning_dict = {
+#     'Grid load forecast': 'Forecasted grid electricity load in the Nord Pool system (MW)',
+#     'Wind power forecast': 'Forecasted wind power generation in the Nord Pool system (MW)',
+#     'OT': 'Observed Nord Pool electricity price (€/MWh, 1-hour resolution)'
+# }#NP
 
 meaning_dict = {
-    'Grid load forecast': 'Forecasted grid electricity load in the Nord Pool system (MW)',
-    'Wind power forecast': 'Forecasted wind power generation in the Nord Pool system (MW)',
-    'OT': 'Observed Nord Pool electricity price (€/MWh, 1-hour resolution)'
-}
+    'System load forecast': 'Forecasted PJM System Load in PJM (MW)',
+    'Zonal COMED load forecast': 'Forecasted Zonal COMED load in PJM (MW)',
+    'OT': "Pennsylvania-New Jersey-Maryland Electricity Price (€/MWh, 1-hour resolution)"
+}#PJM
 
+# meaning_dict = {
+#     'Generation forecast': 'Forecasted generation in Belgium (MW)',
+#     'System load forecast': 'Forecasted system load in Belgium (MW)',
+#     'OT': "Belgium’s Electricity Price (€/MWh, 1-hour resolution)"
+# }#BE FR
+
+# meaning_dict = {
+#     'Wind power forecast': 'Forecasted wind power generation in Germany (MW)',
+#     'Ampirion zonal load forecast': 'Forecasted Ampirion zonal load in Germany (MW)',
+#     'OT': "German’s Electricity Price (€/MWh, 1-hour resolution)"
+# }#DE
 
 def extract_time_series_features(series):
     """
@@ -298,51 +316,47 @@ def _format_feature_stats(title, series):
     return f"- {title}: {json.dumps(stats, ensure_ascii=False)}"
 
 
-def get_results(text, pred_window=None, codeblock_only=False):
+def get_result(text):
+    """
+    从模型输出中提取数值结果
+    """
     if not text or not str(text).strip():
         return []
-
     raw = str(text)
+    res_list = []
     num_pat = r"[-+]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
 
-    m = re.search(r"<answer>(.*?)</answer>", raw, re.DOTALL | re.IGNORECASE)
-    block = m.group(1) if m else raw
-    block = block.strip()
+    match = re.search(r"<answer>(.*?)</answer>", raw, re.DOTALL | re.IGNORECASE)
+    block = match.group(1) if match else raw
+    code = re.search(r"```(?:[a-zA-Z]+)?\s*([\s\S]*?)(?:```|$)", block)
+    content = code.group(1).strip() if code else block.strip()
 
-    m2 = re.search(r"```(?:[a-zA-Z]+)?\s*(.*?)```", block, re.DOTALL)
-    if codeblock_only and not m2:
-        return []
-    content = m2.group(1) if m2 else block
-
-    values = []
-    for line in (content or "").splitlines():
-        s = line.strip()
-        if not s or not re.search(r"\d", s):
+    for line in content.splitlines():
+        item = line.strip()
+        if not item or item.lower().startswith("date") or item.startswith(("<", ">")):
             continue
-        if s.endswith("|"):
-            s = s.rstrip("|").strip()
-        m_end = re.search(num_pat + r"\s*$", s)
-        if not m_end:
+
+        # One-line numeric sequence: 1.0, 2.0, ...
+        numbers = re.findall(num_pat, item.replace(",", " "))
+        if len(numbers) >= 3 and not re.search(r"\d{4}-\d{2}-\d{2}", item):
+            for number in numbers:
+                try:
+                    res_list.append(float(number.replace(",", "")))
+                except ValueError:
+                    pass
             continue
-        if m_end.start() > 0:
-            pre = s[m_end.start() - 1]
-            if pre in (":", "-"):
-                continue
-        cand = m_end.group(0).strip()
 
-        try:
-            v = float(cand.replace(",", ""))
-        except Exception:
-            continue
-        if np.isfinite(v):
-            values.append(float(v))
+        if item.endswith('|'):
+            item = item.rstrip('|').strip()
+        match = re.search(num_pat + r"\s*$", item)
+        if match:
+            try:
+                res_list.append(float(match.group(0).replace(",", "")))
+            except ValueError:
+                pass
+    return res_list
 
-    if (pred_window is not None) and isinstance(pred_window, int) and pred_window > 0:
-        return values[:pred_window]
-    return values
 
-def get_result(text):
-    return get_results(text)
 
 
 def _build_reflection_block(feedback_text):
@@ -452,7 +466,7 @@ def _quick_quality_check(answer_text, pred_window, historical_values, volatility
     Returns:
         tuple[bool, str, list[dict], dict]: (passed, feedback, parsed_forecast, metrics)
     """
-    all_values = get_results(answer_text, pred_window=None, codeblock_only=True)
+    all_values = get_result(answer_text)
     if not all_values:
         return False, "QC failed: no numeric values found inside code block.", [], {}
 
@@ -556,7 +570,7 @@ def _quick_quality_check(answer_text, pred_window, historical_values, volatility
     return True, "QC passed: forecast format and length look good.", parsed, metrics
 
 
-def _run_with_reflection(model, prompt, pred_window, historical_values):
+def _run_with_reflection(model, prompt, pred_window, historical_values, reflection_evidence_builder=None):
     while True:
         try:
             reasoning, result = model(prompt)
@@ -574,7 +588,14 @@ def _run_with_reflection(model, prompt, pred_window, historical_values):
     if passed:
         return reasoning, result, None
 
-    retry_prompt = prompt + _build_reflection_block(feedback)
+    evidence_block = ""
+    if reflection_evidence_builder is not None:
+        try:
+            evidence_block = reflection_evidence_builder(feedback) or ""
+        except Exception as exc:
+            print(f"Warning: failed to build reflection evidence: {exc}")
+            evidence_block = ""
+    retry_prompt = prompt + evidence_block + _build_reflection_block(feedback)
     while True:
         try:
             retry_reasoning, retry_result = model(retry_prompt)
@@ -584,6 +605,176 @@ def _run_with_reflection(model, prompt, pred_window, historical_values):
             retry_reasoning = 'Error'
             retry_result = 'Error'
             time.sleep(1)
+
+
+def _is_auth_error(exc):
+    text = str(exc).lower()
+    return "401" in text or "invalid token" in text or "authentication" in text
+
+
+def _call_model_with_retries(model, prompt, context):
+    max_api_retries = int(os.getenv("MEMCAST_API_MAX_RETRIES", "2"))
+    reasoning = "Error"
+    result = "Error"
+    for attempt in range(1, max_api_retries + 1):
+        try:
+            return model(prompt)
+        except Exception as e:
+            if _is_auth_error(e):
+                raise RuntimeError(
+                    f"API authentication failed during {context}. Check OPENAI_API_KEY and OPENAI_BASE_URL."
+                ) from e
+            print(f"Error during {context}: {e}")
+            if attempt >= max_api_retries:
+                raise
+            time.sleep(1)
+    return reasoning, result
+
+
+def _format_agentic_step(step):
+    evidence = step.get("refined_evidence") or []
+    lines = [
+        f"Stage: {step.get('stage')}",
+        f"Query type: {step.get('evidence_type')}",
+        f"Intermediate uncertainty: {step.get('intermediate_uncertainty')}",
+        f"Evidence query: {step.get('evidence_query')}",
+        "Retrieved evidence:",
+    ]
+    for idx, item in enumerate(evidence, start=1):
+        lines.append(f"{idx}. {item}")
+    lines.append(f"Intermediate judgment to apply: {step.get('intermediate_judgment')}")
+    return "\n".join(lines)
+
+
+def _merge_agentic_steps(round_num, stage, query_type, steps):
+    evidence_query = []
+    retrieved_evidence = []
+    uncertainty = []
+    judgments = []
+    for step in steps:
+        if step.get("evidence_query"):
+            evidence_query.append(step.get("evidence_query"))
+        retrieved_evidence.extend(step.get("refined_evidence") or [])
+        if step.get("intermediate_uncertainty"):
+            uncertainty.append(step.get("intermediate_uncertainty"))
+        if step.get("intermediate_judgment"):
+            judgments.append(step.get("intermediate_judgment"))
+    return {
+        "round": round_num,
+        "stage": stage,
+        "query_type": query_type,
+        "evidence_query": " | ".join(evidence_query),
+        "retrieved_evidence": retrieved_evidence,
+        "intermediate_uncertainty": " | ".join(uncertainty),
+        "intermediate_judgment": " | ".join(judgments),
+    }
+
+
+def _build_agentic_rounds(evidence_payload):
+    steps = evidence_payload.get("steps") or []
+    pattern_steps = [s for s in steps if s.get("evidence_type") == "pattern"]
+    wisdom_failure_steps = [
+        s for s in steps if s.get("evidence_type") in {"wisdom", "failure"}
+    ]
+    law_steps = [s for s in steps if s.get("evidence_type") == "law"]
+    return [
+        _merge_agentic_steps(1, "diagnose_pattern", "pattern", pattern_steps),
+        _merge_agentic_steps(2, "form_hypothesis_and_detect_risk", "wisdom_failure", wisdom_failure_steps),
+        _merge_agentic_steps(3, "verify_constraints", "law", law_steps),
+    ]
+
+
+def _round_reasoning_text(reasoning, response):
+    parts = []
+    if reasoning and reasoning != "Error":
+        parts.append(str(reasoning).strip())
+    if response and response != "Error":
+        parts.append(str(response).strip())
+    return "\n".join(p for p in parts if p).strip() or "Error"
+
+
+def _build_round_prompt(base_prompt, round_info, previous_rounds, pred_window, final_round=False):
+    previous_text = ""
+    if previous_rounds:
+        previous_text = "\n\n### Previous Agentic Reasoning Rounds\n"
+        for item in previous_rounds:
+            previous_text += (
+                f"Round {item['round']} ({item['stage']}):\n"
+                f"{item.get('reasoning', '')}\n\n"
+            )
+
+    evidence_lines = [
+        f"Stage: {round_info['stage']}",
+        f"Query type: {round_info['query_type']}",
+        f"Evidence query: {round_info.get('evidence_query', '')}",
+        f"Intermediate uncertainty: {round_info.get('intermediate_uncertainty', '')}",
+        "Retrieved evidence:",
+    ]
+    for idx, item in enumerate(round_info.get("retrieved_evidence") or [], start=1):
+        evidence_lines.append(f"{idx}. {item}")
+    evidence_lines.append(f"Intermediate judgment to apply: {round_info.get('intermediate_judgment', '')}")
+    evidence_block = "\n".join(evidence_lines)
+
+    if final_round:
+        instruction = f"""
+### Agentic Reasoning Round {round_info['round']}: {round_info['stage']}
+Use this final constraint evidence together with the previous rounds to produce the final forecast.
+Now the final-answer instruction in the base task applies.
+First write a concise reasoning update for this round. Then output the final forecast.
+The final <answer> block must contain exactly {pred_window} numeric forecast values.
+Do not output fewer or more than {pred_window} values.
+"""
+    else:
+        instruction = f"""
+### Agentic Reasoning Round {round_info['round']}: {round_info['stage']}
+Use only this round's retrieved evidence and the historical examples to update the intermediate reasoning.
+This round instruction overrides any final-answer instruction in the base task.
+Do not output the final <answer> block in this round.
+Return a concise intermediate reasoning note only.
+"""
+
+    return (
+        base_prompt
+        + previous_text
+        + "\n\n### Retrieved Evidence For This Round\n"
+        + evidence_block
+        + "\n"
+        + instruction
+    )
+
+
+def _run_agentic_reasoning_rounds(model, base_prompt, evidence_payload, pred_window):
+    round_infos = _build_agentic_rounds(evidence_payload)
+    completed_rounds = []
+    final_reasoning = "Error"
+    final_answer = "Error"
+    for round_info in round_infos:
+        final_round = round_info["round"] == len(round_infos)
+        round_prompt = _build_round_prompt(
+            base_prompt=base_prompt,
+            round_info=round_info,
+            previous_rounds=completed_rounds,
+            pred_window=pred_window,
+            final_round=final_round,
+        )
+        reasoning, response = _call_model_with_retries(
+            model,
+            round_prompt,
+            context=f"agentic round {round_info['round']} ({round_info['stage']})",
+        )
+        round_record = dict(round_info)
+        round_record["reasoning"] = _round_reasoning_text(reasoning, response)
+        round_record["model_reasoning"] = reasoning
+        round_record["model_response"] = response
+        completed_rounds.append(round_record)
+        if final_round:
+            final_reasoning = reasoning
+            final_answer = response
+    combined_reasoning = "\n\n".join(
+        f"Round {item['round']} - {item['stage']}:\n{item.get('reasoning', '')}"
+        for item in completed_rounds
+    )
+    return combined_reasoning or final_reasoning, final_answer, completed_rounds
 
 
 def retrieve_similar_examples(current_data, historical_examples, top_k=5):
@@ -794,7 +985,7 @@ def rerank_examples_by_quality(similar_examples):
         reasoning_string = example.get('reasoning_string', '')
         
         # 评估预测质量
-        predicted = get_results(forecast_string)
+        predicted = get_result(forecast_string)
         # 基于预测结果的完整性评估质量
         predicted_quality = 0.8 if len(predicted) == 96 else 0.3  # 假设pred_window=96
         
@@ -1089,7 +1280,6 @@ def EPF_main_few_shot_reasoning(data_name, attr, look_back, pred_window, number,
     """
 
     result_dir_uq = f'results/EPF/result_uq/{data_name}'
-    result_dir_best = f'results/EPF/result_best/{data_name}'
     
     # 加载数据
     data_dir = './datasets/' + data_name + '.csv'
@@ -1110,11 +1300,6 @@ def EPF_main_few_shot_reasoning(data_name, attr, look_back, pred_window, number,
     max_trainvalid_samples = len(starts)
     saved_number = max_trainvalid_samples + number
 
-    result_file_best = f'{result_dir_best}/result_{attr}_{data_name}_{look_back}_{pred_window}_{saved_number}.json'
-    if os.path.exists(result_file_best):
-        print(f"Existing result found at {result_file_best}. Skipping.")
-        return
-    
     # 取测试集的部分
     start_idx = int(len(data) * 0.8) - look_back
     if start_idx < 0:
@@ -1125,12 +1310,32 @@ def EPF_main_few_shot_reasoning(data_name, attr, look_back, pred_window, number,
     original_attr = attr
     
     # 获取所有三个变量的列名映射（原始名称 -> 实际列名）
+
+    # all_attrs_dict = {
+    #     'Grid load forecast': 'Grid load forecast',
+    #     'Wind power forecast': 'Wind power forecast',
+    #     'OT': 'OT'
+    # }#NP
+
     all_attrs_dict = {
-        'Grid load forecast': 'Grid load forecast',
-        'Wind power forecast': 'Wind power forecast',
+        'System load forecast': 'System load forecast',
+        'Zonal COMED load forecast': 'Zonal COMED load forecast',
         'OT': 'OT'
-    }
+    }#PJM
     
+    # all_attrs_dict = {
+    #     'Generation forecast': 'Generation forecast',
+    #     'System load forecast': 'System load forecast',
+    #     'OT': 'OT'
+    # }#BE FR
+
+    # all_attrs_dict = {
+    #     'Wind power forecast': 'Wind power forecast',
+    #     'Ampirion zonal load forecast': 'Ampirion zonal load forecast',
+    #     'OT': 'OT'
+    # }#DE
+
+
     # 检查并修正列名映射
     for key, value in all_attrs_dict.items():
         if value not in data.columns:
@@ -1168,7 +1373,7 @@ def EPF_main_few_shot_reasoning(data_name, attr, look_back, pred_window, number,
             selected_covs = []
     if not selected_covs:
         fallback = [
-            k for k in ['Grid load forecast', 'Wind power forecast']
+            k for k in ['System load forecast', 'Zonal COMED load forecast']
             if k in data.columns and k != original_attr
         ]
         selected_covs = fallback[:2] if fallback else []
@@ -1200,7 +1405,7 @@ def EPF_main_few_shot_reasoning(data_name, attr, look_back, pred_window, number,
     data_lookback = []
     max_samples = (len(data_full) - look_back) // slide_window + 1
     max_test_samples = (len(data_test_full) - look_back) // slide_window + 1
-    for i in range(min(30, max_test_samples)):
+    for i in range(min(120, max_test_samples)):
         start_idx = i * slide_window
         end_idx = start_idx + look_back
         if end_idx <= len(data_test_full):
@@ -1244,8 +1449,14 @@ def EPF_main_few_shot_reasoning(data_name, attr, look_back, pred_window, number,
     if _vision_analysis:
         # 尝试加载视觉分析的推理结果（如果存在）
         vision_analysis = None
-        vision_result_path_etth = f'Memory/visual/analysis/EPF/{data_name}/test/result_{attr}_{data_name}_{look_back}_{pred_window}_{number}.json'
-        chosen_vision_path = vision_result_path_etth
+        vision_path_candidates = [
+            f'Memory/visual/analysis/EPF/{data_name}/test/result_{attr}_{data_name}_{look_back}_{pred_window}_{number}.json',
+        ]
+        if os.getenv("MEMCAST_ALLOW_MEMORY_VISUAL_FALLBACK", "0") == "1":
+            vision_path_candidates.append(
+                f'Memory/visual/analysis/EPF/{data_name}/memory/result_{attr}_{data_name}_{look_back}_{pred_window}_{number}.json'
+            )
+        chosen_vision_path = next((path for path in vision_path_candidates if os.path.exists(path)), vision_path_candidates[0])
         if os.path.exists(chosen_vision_path):
             try:
                 with open(chosen_vision_path, 'r') as f:
@@ -1488,14 +1699,15 @@ def EPF_main_few_shot_reasoning(data_name, attr, look_back, pred_window, number,
     base_prompt += f' Please provide the complete forecast for the next {pred_window} hours, remember to give me the complete data. '
     base_prompt += 'You must provide the complete data.You mustn\'t omit any content.'
     base_prompt += 'You are not allowed to train any model or call/use any other model, tool, or external resource. You must rely only on your own internal knowledge and logical reasoning to produce the forecast'
+    base_prompt += f' Your final answer must contain exactly {pred_window} numeric forecast values, one value for each future recorded hour. Do not output fewer or more than {pred_window} values.'
     base_prompt +='And your final answer must follow the format'
-    base_prompt +="""
+    base_prompt +=f"""
     <answer>
         \n```\n
-        ...
+        exactly {pred_window} numeric forecast values
         \n```\n
         </answer>
-    Please obey the format strictly. And you must give me the complete answer.
+    Please obey the format strictly. You must give exactly {pred_window} forecast values in the answer block.
     """
     
     # 4. 构造few-shot提示并执行推理
@@ -1514,7 +1726,6 @@ def EPF_main_few_shot_reasoning(data_name, attr, look_back, pred_window, number,
     
     answer = []
     os.makedirs(result_dir_uq, exist_ok=True)
-    os.makedirs(result_dir_best, exist_ok=True)
     result_file_uq = f'{result_dir_uq}/result_{attr}_{data_name}_{look_back}_{pred_window}_{saved_number}.json'
     
     existing_pairs = set()
@@ -1545,113 +1756,104 @@ def EPF_main_few_shot_reasoning(data_name, attr, look_back, pred_window, number,
         print(f"Constructing prompt for method: {method_name}")
         few_shot_prompt = construct_few_shot_prompt(base_prompt, examples, 
                                                 num_examples=num_few_shot_examples,use_summary=use_summary,attr=attr,data_name=data_name,look_back=look_back,pred_window=pred_window)
-        
+        agentic_evidence_payload = build_agentic_evidence_payload(
+            domain="EPF",
+            data_name=data_name,
+            attr=attr,
+            look_back=look_back,
+            pred_window=pred_window,
+            current_values=current_values,
+            retrieved_examples=examples,
+        )
+        agentic_evidence_block = agentic_evidence_payload.get("block", "")
+        few_shot_prompt += agentic_evidence_block
+
         # Save prompt
         prompt_dir = f'Memory/predictions/EPF/prompt/{data_name}'
         os.makedirs(prompt_dir, exist_ok=True)
-        with open(f'{prompt_dir}/prompt_{attr}_{data_name}_{look_back}_{pred_window}_{saved_number}_{method_name}.txt', 'w') as f: 
+        with open(f'{prompt_dir}/prompt_{attr}_{data_name}_{look_back}_{pred_window}_{saved_number}_{method_name}.txt', 'w') as f:
             f.write(few_shot_prompt)
-        
+            f.write("\n\n### Agentic Evidence Plan\n")
+            f.write(agentic_evidence_payload.get("block", ""))
+
         for temp in temps:
             if (str(method_name), float(temp)) in existing_pairs:
                 print(f"Skip existing method={method_name}, temp={temp}")
                 continue
             trajectory_count += 1
             print(f"Trajectory {trajectory_count}/4: Method={method_name}, Temp={temp}")
-            
-            model = gpt4_api_output(api_key=api_key, temperature=temp, top_p=top_p)
-            reasoning, result, reflect_prompt = _run_with_reflection(
+
+            model = deepseek_api_output(api_key=api_key, temperature=temp, top_p=top_p)
+            agentic_evidence_trace = {
+                "initial": agentic_evidence_payload,
+                "reflection": None,
+            }
+            reasoning, result, agentic_reasoning_rounds = _run_agentic_reasoning_rounds(
                 model=model,
-                prompt=few_shot_prompt,
+                base_prompt=few_shot_prompt,
+                evidence_payload=agentic_evidence_payload,
                 pred_window=pred_window,
-                historical_values=current_values,
             )
-            
+
             # Parse result
-            pred_values = get_results(result, pred_window=pred_window)
+            pred_values = get_result(result)
             if len(pred_values) > 0:
                 all_predictions.append(pred_values)
-            
-            entry = {
+
+            answer.append({
                 'index': trajectory_count - 1,
                 'method': method_name,
                 'temperature': temp,
                 'reasoning': reasoning,
                 'answer': result,
                 'parsed_prediction': pred_values,
+                'agentic_evidence_trace': agentic_evidence_trace,
+                'agentic_reasoning_rounds': agentic_reasoning_rounds,
                 'similar_examples_used': [
                     {
                         'index': ex['index'],
                         'similarity': ex['similarity']
                     } for ex in examples
                 ]
-            }
-            if reflect_prompt:
-                entry['reflect_prompt'] = reflect_prompt
-            answer.append(entry)
-            
+            })
     with open(result_file_uq, 'w') as f:
         json.dump(answer, f, indent=4)
     print(f"Saved trajectories to {result_file_uq}")
 
-    trajectory_items = [item for item in answer if item.get('method') != 'ensemble']
-    trajectory_values = []
-    for item in trajectory_items:
-        values = item.get('parsed_prediction')
-        if isinstance(values, list) and len(values) > 0:
-            trajectory_values.append(values)
-        else:
-            trajectory_values.append([])
-    best_idx, similar_meta, llm_answer = select_best_trajectory_with_llm(
-        current_values,
-        historical_examples,
-        trajectory_values,
-        api_key,
-        data_name,
-        attr,
-        look_back,
-        pred_window
-    )
-    if best_idx is None:
-        best_idx = 0 if trajectory_items else None
-        selection_method = "fallback"
-    else:
-        selection_method = "llm"
-    best_entry = None
-    if best_idx is not None and 0 <= best_idx < len(trajectory_items):
-        best_entry = dict(trajectory_items[best_idx])
-        best_entry['selection_method'] = selection_method
-        best_entry['llm_answer'] = llm_answer
-        best_entry['llm_similar_examples'] = similar_meta
-    else:
-        best_entry = {
-            'index': None,
-            'method': None,
-            'temperature': None,
-            'reasoning': None,
-            'answer': None,
-            'parsed_prediction': [],
-            'selection_method': selection_method,
-            'llm_answer': llm_answer,
-            'llm_similar_examples': similar_meta
-        }
-
-    with open(result_file_best, 'w') as f:
-        json.dump([best_entry], f, indent=4)
-
-    # Step 4: 仅更新被检索样例的置信度，不写入新 memory
-    print("Step 4: Updating confidence of retrieved examples...")
+    # Analyze and add to dynamic memory
+    print("Step 4: Analyzing memory reasoning and updating dynamic memory...")
     infer_similar_ids = []
     for ex in reranked_examples_cosine[:num_few_shot_examples]:
-        _idx = ex.get("index")
-        if isinstance(_idx, int):
-            infer_similar_ids.append(f"{data_name}:{attr}:{look_back}:{pred_window}:{_idx}")
-    if infer_similar_ids:
-        meta_path = os.path.join("Memory", "cases", "EPF", "vector_db", data_name, f"db_{attr}_{look_back}_{pred_window}.json")
-        try:
-            _increase_entry_confidence(meta_path, infer_similar_ids, 0.01)
-        except Exception as e:
-            print(f"Error updating confidence: {e}")
+        idx = ex.get("index")
+        if isinstance(idx, int):
+            infer_similar_ids.append(f"{data_name}:{attr}:{look_back}:{pred_window}:{idx}")
+    try:
+        analyze_memory_reasoning(
+            data_name=data_name,
+            api_key=api_key,
+            attr=attr,
+            look_back=look_back,
+            pred_window=pred_window,
+            number=saved_number,
+            output_dir='Memory/cases/summary/EPF',
+            overwrite=True,
+            dedup_enable=True,
+            train_ratio=1.0,
+            debug_trace=True,
+            infer_mode=True,
+            infer_similar_ids=infer_similar_ids
+        )
+        prompt_dir = os.path.join("Memory", "cases", "origin", "EPF", "prompt_cat")
+        prompt_good = os.path.join(prompt_dir, f"prompt_good_{data_name}_{attr}_{look_back}_{pred_window}_{saved_number}.txt")
+        prompt_bad = os.path.join(prompt_dir, f"prompt_bad_{data_name}_{attr}_{look_back}_{pred_window}_{saved_number}.txt")
+        print(f"[TRACE] prompt_good_exists={os.path.exists(prompt_good)} path={prompt_good}")
+        print(f"[TRACE] prompt_bad_exists={os.path.exists(prompt_bad)} path={prompt_bad}")
+        db_path = os.path.join("Memory", "cases", "EPF", "vector_db", data_name, f"db_{attr}_{look_back}_{pred_window}.npz")
+        meta_path = os.path.splitext(db_path)[0] + ".json"
+        print(f"[TRACE] vector_db_exists={os.path.exists(db_path) and os.path.exists(meta_path)} db={db_path}")
+        print("Memory analysis completed.")
+    except Exception as e:
+        print(f"Error during memory analysis: {e}")
     
     print('Few-shot reasoning completed!')
 

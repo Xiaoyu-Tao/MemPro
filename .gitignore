@@ -5,3 +5,8 @@ Backup/
 output*/
 .env
 .claude/
+.DS_Store
+Memory/
+Memory_ETTh1/
+results/
+datasets/

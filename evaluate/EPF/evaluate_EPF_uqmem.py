@@ -13,7 +13,7 @@ load_dotenv()
 
 from utils.metrics import MSE, MAE
 from utils.tools import visual
-from utils.api_ouput import gpt4_api_output
+from utils.api_ouput import deepseek_api_output
 from main.EPF.EPF_main_few_shot_reasoning import retrieve_similar_examples
 
 def parse_prediction_from_answer(answer_text):
@@ -24,10 +24,10 @@ def parse_prediction_from_answer(answer_text):
     pattern = r'<answer>(.*?)</answer>'
     match = re.search(pattern, answer_text, re.DOTALL | re.IGNORECASE)
 
-    if not match:
-        return dates, values
-
-    content = match.group(1).strip()
+    if match:
+        content = match.group(1).strip()
+    else:
+        content = str(answer_text or "").strip()
 
     if content.startswith("```"):
         content = re.sub(r'^```[^\n]*\n', '', content, count=1)
@@ -35,21 +35,32 @@ def parse_prediction_from_answer(answer_text):
         content = content.strip()
 
     lines = content.split('\n')
+    num_pat = r"[-+]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
 
     for line in lines:
         line = line.strip()
         if not line or line.startswith(('date', '<', '>')):  # 跳过表头与标签
             continue
 
-        # 尝试解析逗号分隔
+        # 兼容一整行纯数值序列
+        numbers = re.findall(num_pat, line.replace(",", " "))
+        if len(numbers) >= 3 and not re.search(r"\d{4}-\d{2}-\d{2}", line):
+            for num in numbers:
+                try:
+                    values.append(float(num.replace(",", "")))
+                    dates.append("")
+                except ValueError:
+                    continue
+            continue
+
+        # 尝试解析日期,数值。时间戳里也含冒号，所以取最后一个数值作为预测值。
         if ',' in line:
-            parts = [p.strip() for p in line.split(',')]
-            if len(parts) >= 2:
-                date_str, val_str = parts[0], parts[1]
-            else:
+            parts = [p.strip() for p in line.split(',') if p.strip()]
+            if len(parts) < 2:
                 continue
+            date_str = ",".join(parts[:-1])
+            val_str = parts[-1]
         else:
-            # 尝试空格分隔格式
             parts = line.split()
             if len(parts) >= 3:
                 date_str = parts[0] + ' ' + parts[1]
@@ -60,7 +71,7 @@ def parse_prediction_from_answer(answer_text):
                 continue
 
         try:
-            value = float(val_str)
+            value = float(str(val_str).replace(",", ""))
             dates.append(date_str)
             values.append(value)
         except ValueError:
@@ -296,11 +307,11 @@ def select_best_trajectory_with_llm(current_series, trajectories, reasonings, da
         if blocks:
             distilled_blocks.extend(blocks[:2])
     prompt = _build_llm_selection_prompt(distilled_blocks, trajectories)
-    api_key = os.environ.get('OPENAI_API_KEY', '')
+    api_key = os.environ.get('DEEPSEEK_API_KEY') or os.environ.get('OPENAI_API_KEY', '')
     if not api_key:
-        print("Warning: OPENAI_API_KEY not set. Skipping LLM selection.")
+        print("Warning: DEEPSEEK_API_KEY/OPENAI_API_KEY not set. Skipping LLM selection.")
         return None, similar_meta, None
-    model = gpt4_api_output(api_key=api_key, temperature=0.2, top_p=0.7)
+    model = deepseek_api_output(api_key=api_key, temperature=0.2, top_p=0.7)
     try:
         _, answer = model(prompt)
     except Exception as e:
@@ -574,24 +585,28 @@ def evaluate_single_result(result_file, data_name, attr, look_back, pred_window,
     all_pred_values = []
     all_reasonings = []
     valid_sample_indices = []
+    valid_items = []
 
     for item in results:
         index = item['index']
         answer = item.get('answer', '')
         reasoning = item.get('reasoning', '')
 
-        if isinstance(answer, (dict, list)):
-            answer_text = str(answer)
-        elif answer is None:
-            answer_text = ""
-        else:
-            answer_text = str(answer)
+        pred_values = item.get("parsed_prediction")
+        pred_dates = []
+        if not isinstance(pred_values, list) or len(pred_values) == 0:
+            if isinstance(answer, (dict, list)):
+                answer_text = str(answer)
+            elif answer is None:
+                answer_text = ""
+            else:
+                answer_text = str(answer)
 
-        try:
-            pred_dates, pred_values = parse_prediction_from_answer(answer_text)
-        except Exception as e:
-            print(f"Error parsing answer for index {index}: {e}")
-            pred_dates, pred_values = [], []
+            try:
+                pred_dates, pred_values = parse_prediction_from_answer(answer_text)
+            except Exception as e:
+                print(f"Error parsing answer for index {index}: {e}")
+                pred_dates, pred_values = [], []
 
         numeric_values = []
         for val in pred_values:
@@ -600,10 +615,24 @@ def evaluate_single_result(result_file, data_name, attr, look_back, pred_window,
             except (ValueError, TypeError):
                 numeric_values.append(np.nan)
 
+        if 0 < len(numeric_values) < pred_window:
+            original_len = len(numeric_values)
+            pad_value = numeric_values[-1]
+            pad_count = pred_window - original_len
+            numeric_values.extend([pad_value] * pad_count)
+            print(
+                f"  Segment {i} trajectory {index}: incomplete prediction "
+                f"({original_len}/{pred_window}), padding with last value "
+                f"{pad_value} for {pad_count} step(s)."
+            )
+
         if len(numeric_values) > 0:
             all_pred_values.append(numeric_values)
             all_reasonings.append(reasoning)
             valid_sample_indices.append(index)
+            item_copy = dict(item)
+            item_copy['parsed_prediction'] = numeric_values
+            valid_items.append(item_copy)
 
     if not all_pred_values:
         print(f"⚠️  Warning: Segment {i} - No valid predictions found.")
@@ -781,6 +810,30 @@ def evaluate_single_result(result_file, data_name, attr, look_back, pred_window,
     figure_rel_path = os.path.relpath(figure_path, start=output_root)
     pdf_rel_path = os.path.relpath(pdf_path, start=output_root) if pdf_path else None
 
+    best_dir = os.path.join(output_root, 'result_best', data_name)
+    os.makedirs(best_dir, exist_ok=True)
+    best_result_path = os.path.join(
+        best_dir,
+        f'result_{attr}_{data_name}_{look_back}_{pred_window}_{i}.json'
+    )
+    if best_idx < len(valid_items):
+        best_entry = dict(valid_items[best_idx])
+    else:
+        best_entry = {
+            'index': None,
+            'method': None,
+            'temperature': None,
+            'reasoning': None,
+            'answer': None,
+            'parsed_prediction': [],
+        }
+    best_entry['selection_method'] = selection_method
+    best_entry['llm_answer'] = llm_answer
+    best_entry['llm_similar_examples'] = llm_similar_examples
+    best_entry['selected_score'] = selected_score
+    with open(best_result_path, 'w') as f:
+        json.dump([best_entry], f, indent=4)
+
     result_entry = {
         'index': i,
         'mse': mse,
@@ -845,7 +898,7 @@ def evaluate_all_results(result_dir, data_name, look_back=168, pred_window=24):
 
         attr_all_results = []
 
-        for i in range(30):
+        for i in range(120):
             segment_index = i + 476
             result_file = os.path.join(result_dir, f'result_{attr}_{data_name}_{look_back}_{pred_window}_{segment_index}.json')
 
@@ -877,7 +930,7 @@ def evaluate_all_results(result_dir, data_name, look_back=168, pred_window=24):
             print(f"  Average MAE:  {avg_mae:.6f}")
             print(f"  Average RMSE: {avg_rmse:.6f}")
             print(f"  Valid samples: {len(valid_results)}/{len(attr_all_results)}")
-            print(f"  Available segments: {len(attr_all_results)}/30")
+            print(f"  Available segments: {len(attr_all_results)}/120")
 
             print(f"\n  Individual samples:")
             for r in attr_all_results:
@@ -925,7 +978,7 @@ def print_summary(all_evaluations):
 
 
 if __name__ == "__main__":
-    data_name = 'NP'
+    data_name = 'PJM'
     result_dir = f'./results/EPF/result_uq/{data_name}'
     output_file = f'./results/EPF/result_uq/{data_name}_evaluation_results_uqmem.json'
     print(result_dir)

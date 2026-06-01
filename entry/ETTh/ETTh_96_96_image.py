@@ -8,10 +8,10 @@ import os
 from dotenv import load_dotenv
 load_dotenv()
 
-data_name = 'ETTh1'
+data_name = 'mopex'
 look_back, pred_window = 96, 96
 api_key = os.getenv("OPENAI_API_KEY")
-max_workers = 5    # 并发线程数
+max_workers = int(os.getenv("MEMCAST_MAX_WORKERS", "5"))
 
 def run_task(i, attr):
     # 可选：打印开始/结束（并发多时建议只用进度条）
@@ -20,12 +20,13 @@ def run_task(i, attr):
         data_name, attr, look_back, pred_window, i, api_key=api_key,
         temperature=0.6,
         top_p=0.7,
-        use_summary=True
+        use_summary=True,
+        _vision_analysis=True
     )
     # print(f"Done:  {attr}-{i}")
 
 if __name__ == "__main__":
-    attrs = ['OT']
+    attrs = ['daily streamflow discharge']
     data_path = f'./datasets/{data_name}.csv'
     df = pd.read_csv(data_path)
     start_idx = int(len(df) * 0.8) - look_back
@@ -39,7 +40,7 @@ if __name__ == "__main__":
     # last_n = 30
     # start_boundary = max(sample_count - last_n, 0)
     # tasks = [(i, attr) for attr in attrs for i in range(start_boundary, sample_count)]
-    num_samples=30
+    num_samples = int(os.getenv("MEMCAST_NUM_SAMPLES", "30"))
     tasks = [(i, attr) for attr in attrs for i in range(0, num_samples)]
     # tasks = [(18, 'OT')]
     # tasks = [(2, 'OT')]
