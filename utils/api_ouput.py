@@ -10,7 +10,7 @@ def _api_base_url():
 
 
 def _reasoner_model():
-    return os.getenv("DEEPSEEK_REASONER_MODEL", "deepseek-reasoner")
+    return os.getenv("DEEPSEEK_REASONER_MODEL", "deepseek-v4-flash")
 
 
 def _chat_model():
@@ -22,6 +22,32 @@ def _reasoning_content(message):
         return message.reasoning_content
     extra = getattr(message, "model_extra", None) or {}
     return extra.get("reasoning_content")
+
+
+def _collect_stream(response):
+    """Collect reasoning and answer text from an OpenAI-compatible stream."""
+    reasoning_parts = []
+    answer_parts = []
+
+    for chunk in response:
+        choices = getattr(chunk, "choices", None) or []
+        if not choices:
+            continue
+
+        delta = getattr(choices[0], "delta", None)
+        if delta is None:
+            continue
+
+        reasoning = _reasoning_content(delta)
+        content = getattr(delta, "content", None)
+        if reasoning:
+            reasoning_parts.append(reasoning)
+        if content:
+            answer_parts.append(content)
+
+    reasoning = "".join(reasoning_parts) or None
+    answer = "".join(answer_parts)
+    return reasoning, answer
 
 
 class deepseek_api_output(nn.Module):
@@ -36,14 +62,11 @@ class deepseek_api_output(nn.Module):
             model=_reasoner_model(),
             messages=[
                 {"role": "system", "content": "You are a helpful assistant"},
-                {"role": "user", "content": content},],stream=False,
+                {"role": "user", "content": content},],stream=True,
                 temperature=self.temperature,
                 top_p=self.top_p,
                 max_tokens=16384,)
-        message = response.choices[0].message
-        reasoning = _reasoning_content(message)
-        answer = message.content
-        return reasoning,answer
+        return _collect_stream(response)
 
 class gpt4_api_output(nn.Module):
     def __init__(self, api_key='', temperature=0.6, top_p=0.7):
@@ -62,13 +85,15 @@ class gpt4_api_output(nn.Module):
                 {"role": "system", "content": "You are a helpful assistant."},
                 {"role": "user", "content": content},
             ],
+            stream=True,
             temperature=self.temperature,
             top_p=self.top_p,
             max_tokens=16384,
         )
-        reasoning = None
-        answer = response.choices[0].message.content
-        return reasoning, answer
+        reasoning, answer = _collect_stream(response)
+        return None, answer
+
+
 
 
 
@@ -123,11 +148,11 @@ class deepseek_multimodal_api_output(nn.Module):
                 {"role": "system", "content": "You are a helpful assistant"},
                 user_message
             ],
-            stream=False,
+            stream=True,
             temperature=self.temperature,
             top_p=self.top_p,
             max_tokens=16384,
         )
 
-        answer = response.choices[0].message.content
+        _, answer = _collect_stream(response)
         return answer

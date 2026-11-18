@@ -898,7 +898,7 @@ def evaluate_all_results(result_dir, data_name, look_back=168, pred_window=24):
 
         attr_all_results = []
 
-        for i in range(120):
+        for i in range(30):
             segment_index = i + 476
             result_file = os.path.join(result_dir, f'result_{attr}_{data_name}_{look_back}_{pred_window}_{segment_index}.json')
 
@@ -930,7 +930,7 @@ def evaluate_all_results(result_dir, data_name, look_back=168, pred_window=24):
             print(f"  Average MAE:  {avg_mae:.6f}")
             print(f"  Average RMSE: {avg_rmse:.6f}")
             print(f"  Valid samples: {len(valid_results)}/{len(attr_all_results)}")
-            print(f"  Available segments: {len(attr_all_results)}/120")
+            print(f"  Available segments: {len(attr_all_results)}/30")
 
             print(f"\n  Individual samples:")
             for r in attr_all_results:
@@ -978,9 +978,26 @@ def print_summary(all_evaluations):
 
 
 if __name__ == "__main__":
-    data_name = 'PJM'
-    result_dir = f'./results/EPF/result_uq/{data_name}'
-    output_file = f'./results/EPF/result_uq/{data_name}_evaluation_results_uqmem.json'
+    data_name = 'NP'
+    result_base = os.getenv("MEMCAST_RESULT_BASE", "./results/EPF/result_uq")
+    result_tag = os.getenv("MEMCAST_RESULT_TAG", "").strip()
+    result_dir_override = os.getenv("MEMCAST_RESULT_DIR", "").strip()
+    output_file_override = os.getenv("MEMCAST_OUTPUT_FILE", "").strip()
+
+    if result_dir_override:
+        result_dir = result_dir_override
+    elif result_tag:
+        result_dir = f'{result_base}/{result_tag}/{data_name}'
+    else:
+        result_dir = f'{result_base}/{data_name}'
+
+    if output_file_override:
+        output_file = output_file_override
+    elif result_tag:
+        output_file = f'{result_base}/{result_tag}/{data_name}_evaluation_results_uqmem.json'
+    else:
+        output_file = f'{result_base}/{data_name}_evaluation_results_uqmem.json'
+
     print(result_dir)
     look_back = 168
     pred_window = 24

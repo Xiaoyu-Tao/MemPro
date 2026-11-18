@@ -898,7 +898,7 @@ def evaluate_all_results(result_dir, data_name, look_back=96, pred_window=96):
     Returns:
         所有评估结果的汇总
     """
-    attrs = ['daily streamflow discharge']
+    attrs = ['OT']
     all_evaluations = {}
     
     # 按属性分组，收集所有片段的结果
@@ -946,7 +946,7 @@ def evaluate_all_results(result_dir, data_name, look_back=96, pred_window=96):
             print(f"  Average MAE:  {avg_mae:.6f}")
             print(f"  Average RMSE: {avg_rmse:.6f}")
             print(f"  Valid samples: {len(valid_results)}/{len(attr_all_results)}")
-            print(f"  Available segments: {len(attr_all_results)}/118")
+            print(f"  Available segments: {len(attr_all_results)}/120")
             
             # 打印每个样本的详细结果
             print(f"\n  Individual samples:")
@@ -999,14 +999,31 @@ def print_summary(all_evaluations):
 
 if __name__ == "__main__":
     # 评估ETTh1数据集的结果
-    data_name = 'mopex'
+    data_name = 'ETTh1'
     # for i in [7]:
     #     result_dir = f'/data/songliv/TS/TimeReasoner/output_{i}/result/{data_name}'
     #     output_file = f'/data/songliv/TS/TimeReasoner/output_{i}/evaluation_results.json'
     # result_dir = f'./output_results/ETTh_pastcov_case_gt_multi/result/{data_name}'
     # output_file = f'./output_results/ETTh_pastcov_case_gt_multi/result/{data_name}_evaluation_results.json'
-    result_dir = f'./results/ETTh/result_uq/{data_name}'
-    output_file = f'./results/ETTh/result_uq/{data_name}_evaluation_results_uqmem.json'
+    result_base = os.getenv("MEMCAST_RESULT_BASE", "./results/ETTh/result_uq")
+    result_tag = os.getenv("MEMCAST_RESULT_TAG", "").strip()
+    result_dir_override = os.getenv("MEMCAST_RESULT_DIR", "").strip()
+    output_file_override = os.getenv("MEMCAST_OUTPUT_FILE", "").strip()
+
+    if result_dir_override:
+        result_dir = result_dir_override
+    elif result_tag:
+        result_dir = f'{result_base}/{result_tag}/{data_name}'
+    else:
+        result_dir = f'{result_base}/{data_name}'
+
+    if output_file_override:
+        output_file = output_file_override
+    elif result_tag:
+        output_file = f'{result_base}/{result_tag}/{data_name}_evaluation_results_uqmem.json'
+    else:
+        output_file = f'{result_base}/{data_name}_evaluation_results_uqmem.json'
+
     print(result_dir)
     look_back = 96
     pred_window = 96

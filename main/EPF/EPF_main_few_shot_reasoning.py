@@ -24,10 +24,17 @@ REFLECT=0
 # }#NP
 
 meaning_dict = {
-    'System load forecast': 'Forecasted PJM System Load in PJM (MW)',
-    'Zonal COMED load forecast': 'Forecasted Zonal COMED load in PJM (MW)',
-    'OT': "Pennsylvania-New Jersey-Maryland Electricity Price (€/MWh, 1-hour resolution)"
-}#PJM
+    'Wind power forecast': 'Forecasted wind power generation in Germany (MW)',
+    'Ampirion zonal load forecast': 'Forecasted Ampirion zonal load in Germany (MW)',
+    'OT': "German’s Electricity Price (€/MWh, 1-hour resolution)"
+}#DE
+
+# meaning_dict = {
+#     'System load forecast': 'Forecasted PJM System Load in PJM (MW)',
+#     'Zonal COMED load forecast': 'Forecasted Zonal COMED load in PJM (MW)',
+#     'OT': "Pennsylvania-New Jersey-Maryland Electricity Price (€/MWh, 1-hour resolution)"
+# }#PJM
+
 
 # meaning_dict = {
 #     'Generation forecast': 'Forecasted generation in Belgium (MW)',
@@ -35,11 +42,7 @@ meaning_dict = {
 #     'OT': "Belgium’s Electricity Price (€/MWh, 1-hour resolution)"
 # }#BE FR
 
-# meaning_dict = {
-#     'Wind power forecast': 'Forecasted wind power generation in Germany (MW)',
-#     'Ampirion zonal load forecast': 'Forecasted Ampirion zonal load in Germany (MW)',
-#     'OT': "German’s Electricity Price (€/MWh, 1-hour resolution)"
-# }#DE
+
 
 def extract_time_series_features(series):
     """
@@ -271,7 +274,7 @@ def select_best_trajectory_with_llm(current_values, historical_examples, traject
         if blocks:
             distilled_blocks.extend(blocks[:2])
     prompt = _build_llm_selection_prompt(distilled_blocks, trajectories)
-    model = gpt4_api_output(api_key=api_key, temperature=0.6, top_p=0.7)
+    model = deepseek_api_output(api_key=api_key, temperature=0.6, top_p=0.7)
     try:
         _, answer = model(prompt)
     except Exception:
@@ -1318,10 +1321,16 @@ def EPF_main_few_shot_reasoning(data_name, attr, look_back, pred_window, number,
     # }#NP
 
     all_attrs_dict = {
-        'System load forecast': 'System load forecast',
-        'Zonal COMED load forecast': 'Zonal COMED load forecast',
+        'Wind power forecast': 'Wind power forecast',
+        'Ampirion zonal load forecast': 'Ampirion zonal load forecast',
         'OT': 'OT'
-    }#PJM
+    }#DE
+
+    # all_attrs_dict = {
+    #     'System load forecast': 'System load forecast',
+    #     'Zonal COMED load forecast': 'Zonal COMED load forecast',
+    #     'OT': 'OT'
+    # }#PJM
     
     # all_attrs_dict = {
     #     'Generation forecast': 'Generation forecast',
@@ -1329,11 +1338,7 @@ def EPF_main_few_shot_reasoning(data_name, attr, look_back, pred_window, number,
     #     'OT': 'OT'
     # }#BE FR
 
-    # all_attrs_dict = {
-    #     'Wind power forecast': 'Wind power forecast',
-    #     'Ampirion zonal load forecast': 'Ampirion zonal load forecast',
-    #     'OT': 'OT'
-    # }#DE
+
 
 
     # 检查并修正列名映射
@@ -1373,7 +1378,7 @@ def EPF_main_few_shot_reasoning(data_name, attr, look_back, pred_window, number,
             selected_covs = []
     if not selected_covs:
         fallback = [
-            k for k in ['System load forecast', 'Zonal COMED load forecast']
+            k for k in ['Ampirion zonal load forecast', 'Wind power forecast']
             if k in data.columns and k != original_attr
         ]
         selected_covs = fallback[:2] if fallback else []
@@ -1405,7 +1410,7 @@ def EPF_main_few_shot_reasoning(data_name, attr, look_back, pred_window, number,
     data_lookback = []
     max_samples = (len(data_full) - look_back) // slide_window + 1
     max_test_samples = (len(data_test_full) - look_back) // slide_window + 1
-    for i in range(min(120, max_test_samples)):
+    for i in range(min(30, max_test_samples)):
         start_idx = i * slide_window
         end_idx = start_idx + look_back
         if end_idx <= len(data_test_full):

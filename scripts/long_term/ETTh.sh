@@ -16,9 +16,8 @@ if [ -f .env ]; then
   set +a
 fi
 
-export OPENAI_BASE_URL="${OPENAI_BASE_URL:-https://api.deepseek.com}"
+export OPENAI_BASE_URL="${OPENAI_BASE_URL:-https://api.gpt.ge/v1}"
 
-export OPENAI_API_KEY="sk-84cf9bb401674b649d34cc5ecbf36a6a"
 if [ -z "${OPENAI_API_KEY:-}" ]; then
   echo "OPENAI_API_KEY is not set. Put your DeepSeek API key in .env or export it before running." >&2
   exit 1
@@ -27,7 +26,7 @@ fi
 echo "=========================================="
 echo " Long-term Forecasting: ETTm1 (96->96)"
 echo "=========================================="
-python entry/ETTh/ETTh_96_96_image.py
+python entry/ETTh/ETTh_96_96_image_fixed_order.py
 
 echo "=========================================="
 echo " Done."

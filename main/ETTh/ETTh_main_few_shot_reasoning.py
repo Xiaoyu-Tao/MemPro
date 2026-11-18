@@ -19,17 +19,17 @@ debug=0
 REFLECT=0
 
 
-# meaning_dict = {
-#     'HUFL': 'High Useful Load (high-frequency component of useful electrical load)',
-#     'HULL': 'High UnUseful Load (high-frequency component of non-useful electrical load)',
-#     'MUFL': 'Medium Useful Load (medium-frequency component of useful electrical load)',
-#     'MULL': 'Medium UnUseful Load (medium-frequency component of non-useful electrical load)',
-#     'LUFL': 'Low Useful Load (low-frequency component of useful electrical load)',
-#     'LULL': 'Low UnUseful Load (low-frequency component of non-useful electrical load)',
-#     'OT': 'Oil Temperature (transformer oil temperature, prediction target)',
-#     'tmax': 'Daily maximum temperature',
-#     'tmin': 'Daily minimum temperature'
-# }#ETT
+meaning_dict = {
+    'HUFL': 'High Useful Load (high-frequency component of useful electrical load)',
+    'HULL': 'High UnUseful Load (high-frequency component of non-useful electrical load)',
+    'MUFL': 'Medium Useful Load (medium-frequency component of useful electrical load)',
+    'MULL': 'Medium UnUseful Load (medium-frequency component of non-useful electrical load)',
+    'LUFL': 'Low Useful Load (low-frequency component of useful electrical load)',
+    'LULL': 'Low UnUseful Load (low-frequency component of non-useful electrical load)',
+    'OT': 'Oil Temperature (transformer oil temperature, prediction target)',
+    'tmax': 'Daily maximum temperature',
+    'tmin': 'Daily minimum temperature'
+}#ETT
 
 
 # meaning_dict = {
@@ -52,11 +52,11 @@ REFLECT=0
 #     'OT': 'Real Power (observed sunny photovoltaic power generation, prediction target, kW)'
 # }#sunny_power
 
-meaning_dict = {
-    'mean areal precipitation': 'Meteorological Variable: Mean areal precipitation',
-    'climatic potential evaporation': 'Meteorological Variable: Climatic potential evaporation',
-    'daily streamflow discharge': 'Streamflow Discharge (prediction target)'
-}#MOPEX
+# meaning_dict = {
+#     'mean areal precipitation': 'Meteorological Variable: Mean areal precipitation',
+#     'climatic potential evaporation': 'Meteorological Variable: Climatic potential evaporation',
+#     'daily streamflow discharge': 'Streamflow Discharge (prediction target)'
+# }#MOPEX
 
 
 def extract_time_series_features(series):
@@ -1371,24 +1371,38 @@ def ETTh_main_few_shot_reasoning(data_name, attr, look_back, pred_window, number
     
     # 保存原始attr用于prompt显示
     original_attr = attr
-    
-    # 获取所有三个变量的列名映射（原始名称 -> 实际列名）
+
+
     all_attrs_dict = {
-        'direct_radiation': 'direct_radiation',
-        'wind_direction_80m': 'wind_direction_80m',
-        'wind_speed_80m': 'wind_speed_80m',
-       'temperature_2m': 'temperature_2m',
-       'relative_humidity_2m': 'relative_humidity_2m',
-        'real_power': 'real_power',
-        'precipitation': 'precipitation',
-    }#power
+        'HUFL': 'HUFL',
+        'HULL': 'HULL',
+        'MUFL': 'MUFL',
+        'MULL': 'MULL',
+        'LUFL': 'LUFL',
+        'LULL': 'LULL',
+        'OT': 'OT',
+        'tmax': 'tmax',
+        'tmin': 'tmin'
+    }#ETT   
+
 
     # 获取所有三个变量的列名映射（原始名称 -> 实际列名）
-    all_attrs_dict = {
-        'mean areal precipitation': 'mean areal precipitation',
-        'climatic potential evaporation': 'climatic potential evaporation',
-        'daily streamflow discharge': 'daily streamflow discharge',
-    }#mopex
+    # all_attrs_dict = {
+    #     'direct_radiation': 'direct_radiation',
+    #     'wind_direction_80m': 'wind_direction_80m',
+    #     'wind_speed_80m': 'wind_speed_80m',
+    #    'temperature_2m': 'temperature_2m',
+    #    'relative_humidity_2m': 'relative_humidity_2m',
+    #     'real_power': 'real_power',
+    #     'precipitation': 'precipitation',
+    # }#power
+
+    # # 获取所有三个变量的列名映射（原始名称 -> 实际列名）
+    # all_attrs_dict = {
+    #     'mean areal precipitation': 'mean areal precipitation',
+    #     'climatic potential evaporation': 'climatic potential evaporation',
+    #     'daily streamflow discharge': 'daily streamflow discharge',
+    # }#mopex
 
     # 检查并修正列名映射
     for key, value in all_attrs_dict.items():
@@ -1419,23 +1433,23 @@ def ETTh_main_few_shot_reasoning(data_name, attr, look_back, pred_window, number
     selected_covs = []
 
 
-    if os.path.exists(meta_path):
-        try:
-            with open(meta_path, 'r') as f:
-                meta = json.load(f)
-            covs = meta.get('covariates', [])
-            if isinstance(covs, list) and len(covs) > 0:
-                selected_covs = covs[:2]
-        except:
-            selected_covs = []
-    if not selected_covs:
-        fallback = [k for k in ['mean areal precipitation', 'climatic potential evaporation', 'daily streamflow discharge'] if k in data.columns and k != original_attr]
-        selected_covs = fallback[:2] if fallback else []
+    # if os.path.exists(meta_path):
+    #     try:
+    #         with open(meta_path, 'r') as f:
+    #             meta = json.load(f)
+    #         covs = meta.get('covariates', [])
+    #         if isinstance(covs, list) and len(covs) > 0:
+    #             selected_covs = covs[:2]
+    #     except:
+    #         selected_covs = []
+    # if not selected_covs:
+    #     fallback = [k for k in ['mean areal precipitation', 'climatic potential evaporation', 'daily streamflow discharge'] if k in data.columns and k != original_attr]
+    #     selected_covs = fallback[:2] if fallback else []
         
     # 强制添加温度协变量
-    # for temp_cov in ['tmax', 'tmin']:
-    #     if temp_cov in data.columns and temp_cov not in selected_covs:
-    #         selected_covs.append(temp_cov)
+    for temp_cov in ['tmax', 'tmin']:
+        if temp_cov in data.columns and temp_cov not in selected_covs:
+            selected_covs.append(temp_cov)
             
     covariates = {k: all_attrs_dict.get(k, k) for k in selected_covs if all_attrs_dict.get(k, k) in data.columns}
         
@@ -1464,7 +1478,7 @@ def ETTh_main_few_shot_reasoning(data_name, attr, look_back, pred_window, number
     data_lookback = []
     max_samples = (len(data_full) - look_back) // slide_window + 1
     max_test_samples = (len(data_test_full) - look_back) // slide_window + 1
-    for i in range(min(30, max_test_samples)):
+    for i in range(min(99, max_test_samples)):
         start_idx = i * slide_window
         end_idx = start_idx + look_back
         if end_idx <= len(data_test_full):
