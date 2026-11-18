@@ -1,4 +1,4 @@
-# MemCast: Memory-Driven Time Series Forecasting with Experience-Conditioned Reasoning
+# MemCast++
 
 MemCast builds a memory of historical time series patterns and forecasting experience. At inference time, it retrieves relevant examples, uses them to guide multi-round LLM reasoning, and generates candidate forecasts. The evaluation code selects a trajectory and computes errors against the observed target.
 
