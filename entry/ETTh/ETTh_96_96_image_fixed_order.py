@@ -1,6 +1,6 @@
 # filename: run_etth1_batch_fixed_order.py
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from main.ETTh.ETTh_main_few_shot_reasoning_fixed_order import ETTh_main_few_shot_reasoning
+from utils.progressive_pipeline import run_progressive_sample
 from tqdm import tqdm
 import pandas as pd
 import os
@@ -15,12 +15,13 @@ max_workers = 30
 def run_task(i, attr):
     # 可选：打印开始/结束（并发多时建议只用进度条）
     # print(f"Start: {attr}-{i}")
-    ETTh_main_few_shot_reasoning(
+    run_progressive_sample(
         data_name, attr, look_back, pred_window, i, api_key=api_key,
         temperature=0.6,
         top_p=0.7,
         use_summary=True,
-        _vision_analysis=True
+        _vision_analysis=True,
+        domain="ETTh",
     )
     # print(f"Done:  {attr}-{i}")
 

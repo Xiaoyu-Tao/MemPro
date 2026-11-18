@@ -483,6 +483,13 @@ def score_trajectory(history, forecast, period=24, cov_hist=None, cov_future=Non
     }
 
 
+def _test_result_offset(data_name, look_back, pred_window):
+    """Match the forecast entry point's numbering of pre-test windows."""
+    row_count = len(pd.read_csv(os.path.join("datasets", f"{data_name}.csv"), usecols=["date"]))
+    split_index = int(row_count * 0.8)
+    return len(range(0, split_index - look_back - pred_window + 1, 24))
+
+
 def load_ground_truth(data_name, attr, look_back, pred_window, number):
     """
     加载指定样本的历史输入与真实预测数据 (EPF 版本，使用前80%数据)
@@ -565,7 +572,7 @@ def evaluate_single_result(result_file, data_name, attr, look_back, pred_window,
         attr: 属性名称
         look_back: 回看窗口大小
         pred_window: 预测窗口大小
-        i: 全局段索引 (segment_index，如 476)
+        i: 全局段索引 (训练窗口数量 + 测试样本序号)
 
     Returns:
         评估结果列表
@@ -638,9 +645,10 @@ def evaluate_single_result(result_file, data_name, attr, look_back, pred_window,
         print(f"⚠️  Warning: Segment {i} - No valid predictions found.")
         return []
 
-    # 2. 加载真实值（EPF 偏移：局部序号 = i - 476）
+    # 2. 与预测入口使用相同窗口数量，将结果编号转换为测试样本序号。
     history_dates, history_values, true_dates, true_values, history_df, future_df, target_col, weather_hist, weather_future = load_ground_truth(
-        data_name, attr, look_back, pred_window, i - 476
+        data_name, attr, look_back, pred_window,
+        i - _test_result_offset(data_name, look_back, pred_window)
     )
 
     true_numeric = []
@@ -714,7 +722,10 @@ def evaluate_single_result(result_file, data_name, attr, look_back, pred_window,
     llm_similar_examples = []
     llm_answer = None
 
-    if max_heuristic_score > 0.8:
+    if len(aligned_preds) == 1:
+        best_idx = 0
+        selection_method = "single_candidate"
+    elif max_heuristic_score > 0.8:
         print(f"  Segment {i}: Max heuristic score {max_heuristic_score:.4f} > 0.8. Using heuristic selection.")
         best_idx = int(np.nanargmax(scores))
         selection_method = "heuristic"
@@ -890,6 +901,7 @@ def evaluate_all_results(result_dir, data_name, look_back=168, pred_window=24):
     attrs = ['OT']
 
     all_evaluations = {}
+    result_offset = _test_result_offset(data_name, look_back, pred_window)
 
     for attr in attrs:
         print(f"\n{'='*60}")
@@ -899,7 +911,7 @@ def evaluate_all_results(result_dir, data_name, look_back=168, pred_window=24):
         attr_all_results = []
 
         for i in range(30):
-            segment_index = i + 476
+            segment_index = i + result_offset
             result_file = os.path.join(result_dir, f'result_{attr}_{data_name}_{look_back}_{pred_window}_{segment_index}.json')
 
             if os.path.exists(result_file):
