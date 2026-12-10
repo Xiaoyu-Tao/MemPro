@@ -1,204 +1,172 @@
-# MemCast and MemPro
+<h1 align="center">📈 MemPro<br>Memory-Driven Context-Aware Time Series Forecasting</h1>
 
-## Manuscript experiment entry point
+<p align="center">
+  <a href="#2-set-up-the-environment"><img alt="Python 3.10 or newer" src="https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white"></a>
+  <a href="https://proceedings.mlr.press/v306/tao26a.html"><img alt="MemCast at ICML 2026" src="https://img.shields.io/badge/MemCast-ICML%202026-2867B2"></a>
+  <a href="utils/experiment_protocol.py"><img alt="10 benchmark datasets" src="https://img.shields.io/badge/Benchmarks-10-2EA44F"></a>
+</p>
 
-Use Python 3.10+ and install the runtime dependencies.
+---
+
+**MemPro** uses large language models to forecast time series with evidence from past forecasts and context available at prediction time. It builds on **MemCast** by updating a numerical forecast and using the intermediate state to guide the next retrieval.
+
+> 📝 **MemPro manuscript**<br>
+> *Memory-Driven Context-Aware Time Series Forecasting via Progressive Temporal Reasoning with State-Conditioned Evidence Retrieval*
+>
+> 📄 **Original MemCast paper** · [ICML 2026 proceedings](https://proceedings.mlr.press/v306/tao26a.html) · [arXiv](https://arxiv.org/abs/2602.03164)
+
+---
+
+## 🔍 Overview
+
+- **MemCast** summarizes historical patterns, distills successful and failed reasoning strategies, and induces domain rules from training windows. It uses these memories to generate, select, and verify a forecast.
+- **MemPro** starts from an initial numerical forecast. It retrieves future evolution priors and historical patterns to establish a baseline, then adjusts it with contextual evidence, refines it with reasoning wisdom, and verifies it against applicable rules.
+
+<p align="center">
+  <a href="assets/mempro-framework.png"><img src="assets/mempro-framework.png" alt="MemPro uses five evidence sources across prior-pattern initialization, context adjustment, wisdom refinement, and law verification." width="100%"></a>
+</p>
+
+---
+
+## ✨ Key Features
+
+- **State-conditioned retrieval.** MemPro combines a base retrieval score with a relevance bonus for the unresolved questions from the previous round.
+- **Delayed confidence updates.** MemCast compares its forecast against a moving-average baseline after the full target window has been observed. It rewards entries used for forecasts with lower MSE.
+- **Traceable predictions.** MemPro saves the starting forecast, retrieved evidence, ranking scores, intermediate states, and verification outcomes.
+- **Short- and long-term benchmarks.** The runner supports ten datasets, independent validation-based tuning, and ablations for evidence sources and retrieval order.
+
+---
+
+## 🚀 Getting Started
+
+### 1. Clone the repository
 
 ~~~bash
+git clone --branch codex/progressive-memory-state git@github.com:Xiaoyu-Tao/Agentic-MemCast.git
+cd Agentic-MemCast
+~~~
+
+### 2. Set up the environment
+
+~~~bash
+conda create -n mempro python=3.10
+conda activate mempro
 python -m pip install numpy pandas matplotlib scikit-learn tqdm python-dotenv openai torch
 ~~~
 
-Place the benchmark CSV files under `datasets/`. Each file uses the original target scale and chronological `date` values. Supported dataset identifiers and target columns are listed in [experiment_protocol.py](utils/experiment_protocol.py). Forecast windows use a stride of 24, with lookback/horizon of 168/24 for electricity price forecasting and 96/96 for long-term forecasting.
+Create a `.env` file at the repository root. The runner defaults to `gpt-5` and requests up to 16,384 output tokens. Choose a gateway that accepts the configured model and sampling parameters.
 
-The local MOPEX file has 192 exact duplicate records with overlapping timestamps. For a chronological run with that file, use the explicit `--deduplicate-identical-rows` option in both commands. This gives 12,048 unique rows, so reproduction of the manuscript's 12,240-row MOPEX benchmark requires the corresponding source file or preprocessing protocol.
+~~~dotenv
+OPENAI_BASE_URL=https://your-provider.example/v1
+OPENAI_API_KEY=your-api-key
+OPENAI_EMBEDDING_MODEL=text-embedding-3-small
+# EMBEDDING_BASE_URL=https://your-embedding-provider.example/v1
+~~~
 
-Configure `OPENAI_API_KEY`, `OPENAI_BASE_URL`, and the optional `OPENAI_EMBEDDING_MODEL` or `EMBEDDING_BASE_URL` in `.env`. The manuscript runner uses `gpt-5` by default. Its provider must accept the configured sampling parameters and an output limit of 16,384 tokens. By default, future numeric covariates are restricted to columns with “forecast” in their names. `MEMCAST_KNOWN_FUTURE_COVARIATES` can explicitly select genuinely available columns. Forecast timestamps also provide hour-of-day information.
+### 3. Prepare the data and base forecasts
 
-### Build the memory and run the test set
+Put the CSVs in `datasets/` with chronological timestamps in `date`, the target on its original scale, and the original covariate names. The [dataset registry](utils/experiment_protocol.py) lists the expected filenames and targets. The runner uses numeric columns containing `forecast` as known future context by default. Set `MEMCAST_KNOWN_FUTURE_COVARIATES` to an explicit comma-separated list when additional values are available at prediction time.
+
+**You can use a base forecasting model of your choice with MemPro.** Export its aligned lookback and forecast arrays to `<artifacts>/SmallModelPred/<dataset>/`. Use the original scale and order rows by stride-24 window start or forecast origin. To switch base models, point `--artifacts` to a directory containing the selected model's exports and the memory built for the same data split.
+
+| Windows | Lookback array | Forecast array |
+| --- | --- | --- |
+| All complete training windows | `train_history.npy` | `train_pred.npy` |
+| Validation, when tuning | `val_history.npy` | `val_pred.npy` |
+| Test | `history.npy` | `pred.npy` |
+
+### 4. Build memory and forecast
 
 ~~~bash
 python -m scripts.run_experiment build-memory ETTh1 --artifacts PaperArtifacts/default
+
 python -m scripts.run_experiment run ETTh1 --method mempro \
   --artifacts PaperArtifacts/default --output PaperResults/ETTh1/mempro
 ~~~
 
-The no-tuning protocol uses the first 80% for memory and the last 20% for test targets, with the test boundary rounded up to match the tabulated partitions. The build step generates forecasts without target values in the prompt, describes observed training continuations, distills successful and failed trajectories, merges similar wisdom, and induces executable laws from representative training histories. The manifest ties the memory to its training prefix. An existing completed manifest is preserved. Use a fresh artifact root to rebuild the same dataset under different settings.
+For MemCast, use `--method memcast` and a separate output directory. For a MemPro diagnostic run with seasonal-naive fallback, pass `--allow-seasonal-naive`. Use a fresh artifact root when rebuilding memory for the same dataset under another split.
 
-For MemPro, put the TimeXer exports under `<artifacts>/SmallModelPred/<dataset>/`. The manuscript runner requires `train_history.npy` and `train_pred.npy` for all complete training windows, ordered by stride-24 lookback starts, and `history.npy` and `pred.npy` for the test origins. Values are on the original scale. Both export pairs are checked against the observed lookbacks. For a diagnostic run, `--allow-seasonal-naive` explicitly permits a seasonal fallback. The runner consumes TimeXer exports from the base predictor's training workflow.
+---
 
-For MemCast, pass `--method memcast`. It uses composite cosine–DTW retrieval for historical patterns and reasoning wisdom, samples trajectories and selects one in light of the retrieved wisdom, and allows up to three corrective forecasts. It updates the confidence of used entries strictly after the full target window is available, comparing MSE against the historical moving-average baseline.
+## 📊 Experiments
 
-### Tune independently for each method and dataset
+| Setting | Datasets | Lookback → horizon | Train / validation / test when tuning |
+| --- | --- | --- | --- |
+| Short-term | NP, PJM, BE, FR, DE | 168 → 24 | 70% / 10% / 20% |
+| Long-term | ETTh1, ETTm1, Windy Power, Sunny Power, MOPEX | 96 → 96 | 60% / 20% / 20% |
+
+Each complete forecast window advances by 24 observations. Without tuning, the runner builds memory from the first 80% and forecasts the remaining test windows.
+
+### Tune a method on its validation set
 
 ~~~bash
 printf '%s\n' '[{"k": 1}, {"k": 3}, {"k": 5}, {"k": 7}]' > grid.json
-python -m scripts.run_experiment build-memory NP --validation-split --artifacts PaperArtifacts/tuning
+
+python -m scripts.run_experiment build-memory NP --validation-split \
+  --artifacts PaperArtifacts/tuning
+
 python -m scripts.run_experiment run NP --method memcast --grid grid.json \
   --artifacts PaperArtifacts/tuning --output PaperResults/NP/memcast
 ~~~
 
-Tuning uses the chronological train/validation/test split of 6:2:2 for long-term forecasts and 7:1:2 for short-term forecasts. Both validation and test forecasts use the training-only memory for that protocol. The runner selects the grid option by validation MSE, records the selection, and uses the same settings for all test runs. Validation for MemPro requires `val_history.npy` and `val_pred.npy` aligned to its validation origins. The test set defaults to three independent runs. Each run has its own trajectory and metrics files. The summary reports original-scale MSE and MAE as means and sample standard deviations.
+The runner selects hyperparameters by validation MSE for each method and dataset, records them in `validation_selection.json`, and keeps them fixed during testing. Validation and test use memory built from the training partition. By default, three independent test runs produce per-run trajectories and metrics, and `summary.json` reports the mean and sample standard deviation of original-scale MSE and MAE.
 
-### Run the ablations
+### Reproduce an ablation
 
-| Experiment | Flag |
+| Ablation or sweep | Flags |
 | --- | --- |
-| MemPro fixed retrieval | `--fixed-retrieval` passes an empty question set to every retrieval round |
-| Evidence removal | `--without pattern prior context wisdom law` accepts the sources to remove |
+| MemPro fixed retrieval | `--fixed-retrieval` passes an empty question set in every round |
+| Evidence sources | `--without` followed by any of `pattern prior context wisdom law` |
 | MemPro retrieval order | `--retrieval-order context-first`, `wisdom-first`, or `reverse` |
 | MemCast confidence adaptation | `--no-confidence-adaptation` |
 | MemCast trajectory aggregation | `--aggregation mean` or `--aggregation single` |
 | MemCast input context | `--input-context static`, `dynamic`, or `none` |
-| Retrieval volume, trajectory sampling, and LLM backbone | `--k`, `--trajectories`, `--temperature`, and `--llm-model` |
+| Retrieval volume, sampling, and LLM backbone | `--k`, `--trajectories`, `--temperature`, and `--llm-model` |
 
-Use the validation-selected settings for the corresponding test ablations. The MemPro trace stores the base rank score and question bonus separately. This implementation uses cosine similarity plus confidence for the base score and maximum positive question-to-entry similarity for the bonus. The MemCast defaults are a cosine weight of 0.5, a DTW scale of 1.0, an MA window of 24, and a training-error quantile of 0.4 when constructing memory. These parameters are explicit in the memory manifest or run settings.
+MemCast supports removal of patterns, wisdom, and laws. Keep the validation-selected settings and use a fresh output directory for each variant. MemPro logs cosine similarity plus confidence as the base score and the maximum positive question-to-entry cosine similarity as the bonus. MemCast defaults to a cosine weight of 0.5, a DTW scale of 1.0, and a moving-average window of 24 observations. Memory construction uses a training-error quantile of 0.4 by default.
 
-Use separate output paths for separate methods, datasets, and variants. External baseline training and the archived ETTh1 case require their original implementation and input artifacts.
+<details>
+<summary>Reproduction notes and legacy scripts</summary>
 
-## Legacy entry points
+The available MOPEX copy has 192 duplicate records. Pass `--deduplicate-identical-rows` to both commands for a chronological run with 12,048 unique records. Matching the manuscript's 12,240-row setting requires the corresponding data version or preprocessing protocol. The archived ETTh1 case and external baselines require their original inputs and configurations.
 
-MemCast builds a memory of historical time series patterns and forecasting experience. The default entry points now use a single progressive trajectory: a numerical base forecast, three retrieval-and-state-update stages, and executable law verification with at most one repair. The evaluation code reads the saved trajectory and computes errors against the observed target.
-
-[Paper](https://arxiv.org/abs/2602.03164)
-
-## Supported workflows
-
-| Workflow | Dataset | Target | Lookback | Forecast horizon | Test stride |
-| --- | --- | --- | ---: | ---: | ---: |
-| Short-term electricity price forecasting (EPF) | NP | `OT` | 168 | 24 | 24 |
-| Long-term forecasting (ETTh) | ETTh1 | `OT` | 96 | 96 | 24 |
-
-The default forecast entry points use the first 80% of each series as the pre-test period. Test windows start with the first forecast at the 80% boundary. Both workflows default to 30 test windows.
-
-## Setup
-
-Run the commands from the repository root using Bash and Python 3.10. Create a Python environment and install the packages used by the main workflow.
-
-~~~bash
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install numpy pandas matplotlib scikit-learn tqdm python-dotenv openai torch
-~~~
-
-### Data
-
-Place the experiment CSVs under `datasets/`. Preserve the original column names, time order, and covariates.
-
-~~~text
-datasets/
-├── NP.csv
-└── ETTh1.csv
-~~~
-
-Each CSV needs a `date` column and an `OT` target column. Other numeric columns are available as historical context. Future covariates are included only for columns whose names contain `forecast`, or columns explicitly listed in `MEMCAST_KNOWN_FUTURE_COVARIATES` (comma separated; an empty value disables all future covariates). Do not list future observations that are unavailable at prediction time. In particular, ETTh load measurements are historical context by default.
-
-For small-model numerical anchors, place matching `history.npy` and `pred.npy` files under `SmallModelPred/NP/` and `SmallModelPred/ETTh1/`. Files must use the original data scale, with shape `(samples, lookback)` and `(samples, horizon)` respectively (a trailing singleton channel is also accepted). Sample order must match the test windows, starting at the 80% forecast boundary, stride 24. History mismatch, missing alignment history, or incomplete forecasts are errors.
-
-Optional `train_history.npy` and `train_pred.npy` in the same folder provide training prior entries, ordered by training-window starts `0, 24, ...` with the full target horizon before the 80% boundary. When forecasts are absent, the minimal implementation uses an explicitly labelled 24-step seasonal-naive forecaster; it does not train TimeXer. This fallback is a runnable baseline, not a reproduction of the paper's default base model.
-
-### API configuration
-
-Create a private `.env` file at the repository root. Fill in the URL, key, and model IDs from your OpenAI-compatible provider. The reasoning and text models must support chat completions, and the multimodal model must accept image inputs for memory construction.
-
-~~~dotenv
-OPENAI_BASE_URL='https://your-provider.example/v1'
-OPENAI_API_KEY='your-api-key'
-DEEPSEEK_REASONER_MODEL='your-reasoning-model'
-DEEPSEEK_CHAT_MODEL='your-chat-model'
-DEEPSEEK_MULTIMODAL_MODEL='your-vision-model'
-OPENAI_EMBEDDING_MODEL='text-embedding-3-small'
-# Optional separate provider for Context/Wisdom text embeddings:
-# EMBEDDING_BASE_URL='https://your-embedding-provider.example/v1'
-~~~
-
-The embedding endpoint must support embeddings. Context/Wisdom memory texts are embedded and cached on the first run; subsequent samples embed only their two state-dependent queries. Embedding failures are reported instead of silently switching representation spaces.
-
-## Run the experiments
-
-### 1. Build the memory
+The earlier NP and ETTh1 scripts remain available for legacy artifacts. They use their original `Memory/` and `results/` layouts.
 
 ~~~bash
 MEMCAST_NUM_SAMPLES=30 bash scripts/accumulation/build_memory.sh
-~~~
 
-This script builds memory for NP and ETTh1. It renders historical and test windows, converts the images to text, generates initial historical forecasts, and summarizes forecasting experience. It writes its working files under `Memory/`. If a matching memory and the required visual analyses are already present, start at the forecasting step.
-
-The progressive entry points reuse training-derived summaries for Wisdom and build their other memory banks directly from complete windows in the first 80% of the CSV. They do not require test image analyses. Training bank data and text embeddings are cached under `Memory/progressive/`; test states are stored only in result files, not added to training memory. If training Wisdom summaries are absent, that bank is empty and recorded as missing evidence rather than fabricated.
-
-### 2. Forecast and evaluate NP
-
-~~~bash
 bash scripts/short_term/NP.sh
 bash scripts/evaluate/EPF.sh
-~~~
 
-The forecast script calls `entry/EPF/EPF_168_24_image_fixed_order.py`, which uses `utils/progressive_pipeline.py`. The evaluation script calls `evaluate/EPF/evaluate_EPF_uqmem.py` and reads the generated trajectory.
-
-### 3. Forecast and evaluate ETTh1
-
-~~~bash
 bash scripts/long_term/ETTh.sh
 bash scripts/evaluate/ETTh.sh
 ~~~
 
-The forecast script calls `entry/ETTh/ETTh_96_96_image_fixed_order.py`. The evaluation script calls `evaluate/ETTh/evaluate_ETT_uqmem.py`.
+</details>
 
-### One-instance reasoning
+---
 
-1. Initialize `B0` from the aligned small-model forecast, or the labelled seasonal-naive fallback.
-2. Retrieve Top-3 Pattern entries and Top-3 Prior entries by standardized historical-window features; update the full numerical state to `B1`.
-3. Retrieve Top-3 Context entries using current contextual conditions and `B1` concerns; update to `B2`.
-4. Retrieve Top-3 Wisdom entries using the current conditions, forecast summary, adjustment and concerns; update to `B3`.
-5. Check applicable laws. Return immediately if valid; otherwise request one correction and check again. Persist any unresolved violations.
-
-Context and Wisdom search their own full training banks, independently of the Pattern matches. Each LLM update returns JSON with `forecast`, `adjustment`, `context_summary` and `concerns`. Forecast length and finite values are validated. Invalid structured updates retain the previous valid state and are logged. The base anchor, per-stage retrieval queries/evidence, input/output states and final verification are saved alongside the legacy `answer` and `parsed_prediction` fields.
-
-There are three reasoning calls per trajectory, plus at most one law repair, and two query embedding calls when text banks are nonempty. The previous Cosine/DTW-by-temperature six-candidate loop is not used by these default entry points. The earlier implementations in `main/*/*_few_shot_reasoning_fixed_order.py` remain available separately.
-
-The minimal built-in laws check horizon length and finite numeric values. Optional domain rules can be placed at `Memory/laws/{domain}/{data_name}.json`; rules must have explicit applicability and executable constraints. No blanket non-negativity rule is imposed on electricity prices.
-
-### Offline checks
+## 🧪 Offline Tests
 
 ~~~bash
 python -m unittest discover -s tests -v
 ~~~
 
-These checks use simulated models/embeddings and synthetic time series; they do not call providers or measure forecasting accuracy.
+The tests exercise chronological splits, retrieval, confidence updates, and forecast validation with simulated models and embeddings.
 
-### Sample counts
+## 📝 Citation
 
-`MEMCAST_NUM_SAMPLES` controls both forecasting entry points and ETTh1 evaluation. Set the same value for ETTh1 forecasting and evaluation when using a custom count. NP evaluation currently scans the first 30 test windows. The memory build command above sets 30 for the ETTh1 initial historical forecast step, whose standalone default is 10.
-
-## Outputs
-
-| Artifact | NP | ETTh1 |
-| --- | --- | --- |
-| Candidate trajectories | `results/EPF/result_uq/NP/` | `results/ETTh/result_uq/ETTh1/` |
-| Selected trajectories | `results/EPF/result_best/NP/` | `results/ETTh/result_best/ETTh1/` |
-| Evaluation summary | `results/EPF/result_uq/NP_evaluation_results_uqmem.json` | `results/ETTh/result_uq/ETTh1_evaluation_results_uqmem.json` |
-
-The summaries report MSE, MAE, mean per-window RMSE, and the number of valid evaluated windows. Check that `OT` contains metrics and that `num_samples` matches the intended evaluation count. An `OT` value of `null` means the evaluator found no valid predictions.
-
-For evaluation with predictions outside the default folder, set `MEMCAST_RESULT_DIR` to the candidate directory. Set `MEMCAST_OUTPUT_FILE` to customize the metrics file path.
-
-## Repository layout
-
-| Path | Purpose |
-| --- | --- |
-| `scripts/` | Commands for memory construction, forecasting, and evaluation |
-| `entry/` | Python entry points for the EPF and ETTh workflows |
-| `main/` | Visualization, memory construction, retrieval, and forecasting logic |
-| `evaluate/` | Trajectory selection and metric computation |
-| `prompt/` | Memory extraction and refinement prompts |
-| `utils/` | API clients, evidence preparation, and metric utilities |
-
-## Citation
+To cite the original MemCast work, use its proceedings entry. [PMLR](https://proceedings.mlr.press/v306/tao26a.html)
 
 ~~~bibtex
-@article{tao2026memcast,
-  title={MemCast: Memory-Driven Time Series Forecasting with Experience-Conditioned Reasoning},
-  author={Tao, Xiaoyu and Cheng, Mingyue and Guo, Ze and Yu, Shuo and Liu, Yaguo and Liu, Qi and Wang, Shijin},
-  journal={arXiv preprint arXiv:2602.03164},
-  year={2026}
+@inproceedings{pmlr-v306-tao26a,
+  title     = {{M}em{C}ast: Memory-Driven Time Series Forecasting with Experience-Conditioned Reasoning},
+  author    = {Tao, Xiaoyu and Cheng, Mingyue and Guo, Ze and Yu, Shuo and Liu, Yaguo and Liu, Qi and Wang, Shijin},
+  booktitle = {Proceedings of the 43rd International Conference on Machine Learning},
+  series    = {Proceedings of Machine Learning Research},
+  volume    = {306},
+  pages     = {119553--119569},
+  year      = {2026},
+  url       = {https://proceedings.mlr.press/v306/tao26a.html}
 }
 ~~~
