@@ -493,6 +493,13 @@ def score_trajectory(history, forecast, period=24, cov_hist=None, cov_future=Non
     }
 
 
+def _test_result_offset(data_name, look_back, pred_window):
+    """Match the forecast entry point's numbering of pre-test windows."""
+    row_count = len(pd.read_csv(os.path.join("datasets", f"{data_name}.csv"), usecols=["date"]))
+    split_index = int(row_count * 0.8)
+    return len(range(0, split_index - look_back - pred_window + 1, 24))
+
+
 def load_ground_truth(data_name, attr, look_back, pred_window, number):
     """
     加载指定样本的历史输入与真实预测数据
@@ -660,7 +667,8 @@ def evaluate_single_result(result_file, data_name, attr, look_back, pred_window,
 
     # 2. 加载真实值
     history_dates, history_values, true_dates, true_values, history_df, future_df, target_col, weather_hist, weather_future = load_ground_truth(
-        data_name, attr, look_back, pred_window, i - 401
+        data_name, attr, look_back, pred_window,
+        i - _test_result_offset(data_name, look_back, pred_window)
     )
     
     true_numeric = []
@@ -728,7 +736,10 @@ def evaluate_single_result(result_file, data_name, attr, look_back, pred_window,
     llm_answer = None
 
     max_heuristic_score = np.nanmax(scores)
-    if max_heuristic_score > 0.8:
+    if len(aligned_preds) == 1:
+        best_idx = 0
+        selection_method = "single_candidate"
+    elif max_heuristic_score > 0.8:
         print(f"  Segment {i}: Max heuristic score {max_heuristic_score:.4f} > 0.8. Using heuristic selection.")
         best_idx = int(np.nanargmax(scores))
         selection_method = "heuristic"
@@ -900,6 +911,7 @@ def evaluate_all_results(result_dir, data_name, look_back=96, pred_window=96):
     """
     attrs = ['OT']
     all_evaluations = {}
+    result_offset = _test_result_offset(data_name, look_back, pred_window)
     
     # 按属性分组，收集所有片段的结果
     for attr in attrs:
@@ -912,7 +924,7 @@ def evaluate_all_results(result_dir, data_name, look_back=96, pred_window=96):
         # 遍历测试片段。默认只评估少量样本，避免调试阶段额外 API/时间成本。
         num_samples = int(os.getenv("MEMCAST_NUM_SAMPLES", "30"))
         for i in range(num_samples):
-            segment_index = i + 401
+            segment_index = i + result_offset
             result_file = os.path.join(result_dir, f'result_{attr}_{data_name}_{look_back}_{pred_window}_{segment_index}.json')
             
             if os.path.exists(result_file):

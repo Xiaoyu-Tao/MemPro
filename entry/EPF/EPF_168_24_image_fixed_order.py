@@ -7,7 +7,7 @@ import pandas as pd
 from dotenv import load_dotenv
 from tqdm import tqdm
 
-from main.EPF.EPF_main_few_shot_reasoning_fixed_order import EPF_main_few_shot_reasoning
+from utils.progressive_pipeline import run_progressive_sample
 
 
 load_dotenv()
@@ -19,7 +19,7 @@ max_workers = 30
 
 
 def run_task(i, attr):
-    EPF_main_few_shot_reasoning(
+    run_progressive_sample(
         data_name,
         attr,
         look_back,
@@ -30,6 +30,7 @@ def run_task(i, attr):
         top_p=0.7,
         use_summary=True,
         _vision_analysis=True,
+        domain="EPF",
     )
 
 
