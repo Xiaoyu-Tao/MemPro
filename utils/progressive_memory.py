@@ -17,7 +17,7 @@ import numpy as np
 import pandas as pd
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 _BUILD_LOCK = threading.RLock()
 _READY: dict[tuple, "ProgressiveMemory"] = {}
 
@@ -73,6 +73,11 @@ def summarize_context(past_df, future_df=None, *, domain, data_name, attr, covar
             valid_past, valid_future = past[np.isfinite(past)], future[np.isfinite(future)]
             delta = float(np.mean(valid_future) - np.mean(valid_past)) if len(valid_future) and len(valid_past) else None
             lines.append(f"Context {col}; known future: {_stats(future)}; mean change={delta}.")
+    if future_df is not None and "date" in future_df:
+        dates = pd.to_datetime(future_df["date"], errors="coerce")
+        if dates.notna().all() and len(dates):
+            hours = ", ".join(str(hour) for hour in dates.dt.hour)
+            lines.append(f"Forecast hour of day by step: {hours}.")
     if len(lines) == 1:
         lines.append("No numeric covariates available.")
     return "\n".join(lines)
@@ -237,10 +242,56 @@ class ProgressiveMemory:
                        for key in ("domain", "data_name", "attr", "pred_window"))]
 
 
+    def retrieve(self, bank, sample, questions, k):
+        """Rank eligible entries by source-specific base score plus question relevance."""
+        entries = self.banks[bank]
+        indices = [
+            index for index, entry in enumerate(entries)
+            if bank != "law" or (
+                entry["kind"] not in {"length", "finite"}
+                and all(entry.get(key) in (None, "*", sample.get(key))
+                        for key in ("domain", "data_name", "attr", "pred_window"))
+            )
+        ]
+        if k <= 0 or not indices:
+            return []
+
+        vectors = self.arrays[f"{bank}_vectors"][indices]
+        base_query = None
+        if bank in {"context", "wisdom"}:
+            base_query = (
+                f"{sample.get('context_summary', '')}\n"
+                f"Observed target history statistics: {_stats(sample['history'])}."
+            )
+        queries = ([base_query] if base_query is not None else []) + list(questions)
+        query_vectors = _unit_rows(self.embedder(queries), len(queries)) if queries else None
+        if bank in {"prior", "pattern"}:
+            similarity = self._pattern_scores(sample, bank)[indices]
+        elif base_query is not None:
+            similarity = vectors @ query_vectors[0]
+        else:
+            similarity = np.ones(len(indices))
+        confidence = np.asarray([_confidence(entries[i].get("confidence", 0)) for i in indices])
+        base_score = similarity + confidence
+        bonus = np.zeros(len(indices))
+        if questions:
+            question_vectors = query_vectors[-len(questions):]
+            bonus = np.maximum(0.0, np.max(vectors @ question_vectors.T, axis=1))
+
+        ranking = np.argsort(-(base_score + bonus), kind="stable")[:k]
+        return [
+            dict(entries[indices[i]], similarity=float(similarity[i]),
+                 base_score=float(base_score[i]), question_bonus=float(bonus[i]),
+                 retrieval_score=float(base_score[i] + bonus[i]))
+            for i in ranking
+        ]
+
+
 def prepare_memory(*, domain, data_name, attr, look_back, pred_window, training_data,
                    covariate_columns, api_key, repo_root=".", stride=24,
                    known_future_covariates=None, embedder: Callable | None = None,
-                   embedding_identity: str | None = None):
+                   embedding_identity: str | None = None, require_model_priors=False,
+                   artifact_root=None, embed_text=True):
     """Build/cache all banks from the supplied training partition, never test rows.
 
     Custom embedders accept list[str] and return a 2-D numeric array; an explicit
@@ -252,15 +303,18 @@ def prepare_memory(*, domain, data_name, attr, look_back, pred_window, training_
     if attr not in training_data:
         raise ValueError(f"Target column {attr!r} is absent from training data")
     root = Path(repo_root).resolve()
+    artifacts = Path(artifact_root).resolve() if artifact_root is not None else root
     covariates = [c for c in covariate_columns if c != attr and c in training_data]
     future_columns = ([c for c in covariates if "forecast" in c.lower()]
                       if known_future_covariates is None else [c for c in known_future_covariates if c in covariates])
-    if embedder is None:
+    if not embed_text:
+        embedding_identity = "disabled"
+    elif embedder is None:
         embedder, embedding_identity = _embedding_backend(api_key)
     elif not embedding_identity:
         raise ValueError("Custom embedder requires embedding_identity for cache safety")
 
-    metadata_path = root / "Memory" / "cases" / domain / "vector_db" / data_name / f"db_{attr}_{look_back}_{pred_window}.json"
+    metadata_path = artifacts / "Memory" / "cases" / domain / "vector_db" / data_name / f"db_{attr}_{look_back}_{pred_window}.json"
     metadata = _read_json(metadata_path, {})
     source_entries = metadata.get("entries", []) if isinstance(metadata, dict) else []
     starts = list(range(0, len(training_data) - look_back - pred_window + 1, stride))
@@ -281,13 +335,13 @@ def prepare_memory(*, domain, data_name, attr, look_back, pred_window, training_
             continue
         if index not in valid_indices or not entry.get("summary_file"):
             continue
-        path = _resolve_summary(root, entry["summary_file"])
+        path = _resolve_summary(artifacts, entry["summary_file"])
         payload = _read_json(path)
         if isinstance(payload, dict):
             summaries[index] = (entry, payload)
             sources.append((str(path), path.read_bytes()))
 
-    law_path = root / "Memory" / "laws" / domain / f"{data_name}.json"
+    law_path = artifacts / "Memory" / "laws" / domain / f"{data_name}.json"
     law_payload = _read_json(law_path, [])
     laws = law_payload.get("laws", []) if isinstance(law_payload, dict) else law_payload
     if not isinstance(laws, list):
@@ -306,11 +360,13 @@ def prepare_memory(*, domain, data_name, attr, look_back, pred_window, training_
             raise ValueError("Applicable length law must match the requested forecast horizon")
         rules.append(dict(rule, id=rule.get("id", f"custom-law-{position}"), confidence=_confidence(rule.get("confidence", 1.0))))
 
-    model_dir = root / "SmallModelPred" / data_name
+    model_dir = artifacts / "SmallModelPred" / data_name
     prior_paths = [model_dir / "train_history.npy", model_dir / "train_pred.npy"]
     if prior_paths[0].exists() != prior_paths[1].exists():
         raise ValueError("Historical model priors require both train_history.npy and train_pred.npy")
-    patterns_path = root / "Memory" / "pattern" / domain / data_name
+    patterns_path = artifacts / "Memory" / "pattern" / domain / data_name
+    if require_model_priors and not prior_paths[0].exists():
+        raise FileNotFoundError(f"TimeXer training exports are required in {model_dir}")
     pattern_payloads = {}
     for index in valid_indices:
         path = patterns_path / f"pattern_{attr}_{data_name}_{look_back}_{pred_window}_{index}.json"
@@ -323,9 +379,11 @@ def prepare_memory(*, domain, data_name, attr, look_back, pred_window, training_
     options = dict(schema=SCHEMA_VERSION, domain=domain, data_name=data_name, attr=attr,
                    look_back=look_back, pred_window=pred_window, stride=stride,
                    covariates=covariates, future_columns=future_columns, embedding_identity=embedding_identity,
-                   training_rows=len(training_data), training_window_count=len(starts))
+                   training_rows=len(training_data), training_window_count=len(starts),
+                   require_model_priors=require_model_priors, embed_text=embed_text)
     fingerprint.update(json.dumps(options, sort_keys=True).encode())
-    selected = training_data[[attr] + covariates]
+    date_columns = ["date"] if "date" in training_data else []
+    selected = training_data[[attr] + covariates + date_columns]
     fingerprint.update(pd.util.hash_pandas_object(selected, index=False).values.tobytes())
     fingerprint.update(json.dumps(source_entries, sort_keys=True).encode())
     fingerprint.update(json.dumps(rules, sort_keys=True).encode())
@@ -353,7 +411,7 @@ def prepare_memory(*, domain, data_name, attr, look_back, pred_window, training_
                 if str(arrays.pop("cache_fingerprint")) != stamp:
                     raise ValueError("Cache metadata and vector files have different fingerprints")
                 banks = cached["banks"]
-                for bank in ("context", "wisdom"):
+                for bank in banks if embed_text else ():
                     arrays[f"{bank}_vectors"] = _unit_rows(arrays[f"{bank}_vectors"], len(banks[bank]))
                 memory = ProgressiveMemory(banks, arrays, embedder, embedding_identity)
                 _READY[key] = memory
@@ -365,12 +423,13 @@ def prepare_memory(*, domain, data_name, attr, look_back, pred_window, training_
         if prior_paths[0].exists():
             prior_histories = np.load(prior_paths[0], allow_pickle=False)
             prior_predictions = np.load(prior_paths[1], allow_pickle=False)
-            if len(prior_histories) != len(prior_predictions) or len(prior_histories) > len(starts):
+            length = len(prior_histories)
+            if length != len(prior_predictions) or length > len(starts) or (require_model_priors and length != len(starts)):
                 raise ValueError("Training model prior arrays do not match training stride-window indices")
 
         banks = {name: [] for name in ("pattern", "prior", "context", "wisdom", "law")}
         banks["law"] = rules
-        feature_rows = []
+        feature_rows, history_rows = [], []
         for index, start in enumerate(starts):
             past = training_data.iloc[start:start + look_back]
             future = training_data.iloc[start + look_back:start + look_back + pred_window]
@@ -387,6 +446,7 @@ def prepare_memory(*, domain, data_name, attr, look_back, pred_window, training_
             text = pattern if isinstance(pattern, str) and pattern.strip() else f"Observed training continuation: {_stats(target)}."
             banks["pattern"].append(dict(shared, id=f"pattern:{case_id}", text=text, type="pattern"))
             feature_rows.append(extract_features(history))
+            history_rows.append(history)
             forecast, forecaster = seasonal_naive(history, pred_window), "seasonal_naive"
             if prior_histories is not None and index < len(prior_histories):
                 model_history = np.asarray(prior_histories[index], dtype=float).reshape(-1)
@@ -402,8 +462,8 @@ def prepare_memory(*, domain, data_name, attr, look_back, pred_window, training_
                                        forecaster=forecaster, confidence=reliability,
                                        confidence_kind="relative_training_mae",
                                        text=f"{forecaster} training prediction; MAE={mae:.6g}; reliability={reliability:.6g}."))
-            if covariates:
-                text = summarize_context(past, future[future_columns], domain=domain, data_name=data_name,
+            if covariates or "date" in past:
+                text = summarize_context(past, future[future_columns + date_columns], domain=domain, data_name=data_name,
                                          attr=attr, covariate_columns=covariates)
                 banks["context"].append(dict(shared, id=f"context:{case_id}", text=text, type="context"))
             if index in summaries:
@@ -420,13 +480,16 @@ def prepare_memory(*, domain, data_name, attr, look_back, pred_window, training_
         feature_scale = np.std(features, axis=0)
         arrays = dict(pattern_features=features, prior_features=features.copy(),
                       feature_mean=np.mean(features, axis=0), feature_scale=np.where(feature_scale > 0, feature_scale, 1.0))
-        texts = [entry["text"] for bank in ("context", "wisdom") for entry in banks[bank]]
-        if texts:
+        arrays["training_histories"] = np.asarray(history_rows)
+        arrays["training_indices"] = np.asarray([entry["index"] for entry in banks["pattern"]])
+        if embed_text:
+            texts = [entry.get("text") or json.dumps(entry, sort_keys=True)
+                     for entries in banks.values() for entry in entries]
             embedded = _unit_rows(embedder(texts), len(texts))
-        else:
-            embedded = np.zeros((0, 0))
-        split = len(banks["context"])
-        arrays["context_vectors"], arrays["wisdom_vectors"] = embedded[:split], embedded[split:]
+            offset = 0
+            for bank, entries in banks.items():
+                arrays[f"{bank}_vectors"] = embedded[offset:offset + len(entries)]
+                offset += len(entries)
         cache_base.parent.mkdir(parents=True, exist_ok=True)
         # Write via temporary paths so concurrent readers never see a partially written pair.
         temp_npz = npz_path.with_name(npz_path.name + f".{os.getpid()}.tmp")

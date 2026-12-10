@@ -1,4 +1,61 @@
-# MemCast++
+# MemCast and MemPro
+
+## Manuscript experiment entry point
+
+Use Python 3.10+ and install the runtime dependencies.
+
+~~~bash
+python -m pip install numpy pandas matplotlib scikit-learn tqdm python-dotenv openai torch
+~~~
+
+Place the benchmark CSV files under `datasets/`. Each file uses the original target scale and chronological `date` values. Supported dataset identifiers and target columns are listed in [experiment_protocol.py](utils/experiment_protocol.py). Forecast windows use a stride of 24, with lookback/horizon of 168/24 for electricity price forecasting and 96/96 for long-term forecasting.
+
+The local MOPEX file has 192 exact duplicate records with overlapping timestamps. For a chronological run with that file, use the explicit `--deduplicate-identical-rows` option in both commands. This gives 12,048 unique rows, so reproduction of the manuscript's 12,240-row MOPEX benchmark requires the corresponding source file or preprocessing protocol.
+
+Configure `OPENAI_API_KEY`, `OPENAI_BASE_URL`, and the optional `OPENAI_EMBEDDING_MODEL` or `EMBEDDING_BASE_URL` in `.env`. The manuscript runner uses `gpt-5` by default. Its provider must accept the configured sampling parameters and an output limit of 16,384 tokens. By default, future numeric covariates are restricted to columns with “forecast” in their names. `MEMCAST_KNOWN_FUTURE_COVARIATES` can explicitly select genuinely available columns. Forecast timestamps also provide hour-of-day information.
+
+### Build the memory and run the test set
+
+~~~bash
+python -m scripts.run_experiment build-memory ETTh1 --artifacts PaperArtifacts/default
+python -m scripts.run_experiment run ETTh1 --method mempro \
+  --artifacts PaperArtifacts/default --output PaperResults/ETTh1/mempro
+~~~
+
+The no-tuning protocol uses the first 80% for memory and the last 20% for test targets, with the test boundary rounded up to match the tabulated partitions. The build step generates forecasts without target values in the prompt, describes observed training continuations, distills successful and failed trajectories, merges similar wisdom, and induces executable laws from representative training histories. The manifest ties the memory to its training prefix. An existing completed manifest is preserved. Use a fresh artifact root to rebuild the same dataset under different settings.
+
+For MemPro, put the TimeXer exports under `<artifacts>/SmallModelPred/<dataset>/`. The manuscript runner requires `train_history.npy` and `train_pred.npy` for all complete training windows, ordered by stride-24 lookback starts, and `history.npy` and `pred.npy` for the test origins. Values are on the original scale. Both export pairs are checked against the observed lookbacks. For a diagnostic run, `--allow-seasonal-naive` explicitly permits a seasonal fallback. The runner consumes TimeXer exports from the base predictor's training workflow.
+
+For MemCast, pass `--method memcast`. It uses composite cosine–DTW retrieval for historical patterns and reasoning wisdom, samples trajectories and selects one in light of the retrieved wisdom, and allows up to three corrective forecasts. It updates the confidence of used entries strictly after the full target window is available, comparing MSE against the historical moving-average baseline.
+
+### Tune independently for each method and dataset
+
+~~~bash
+printf '%s\n' '[{"k": 1}, {"k": 3}, {"k": 5}, {"k": 7}]' > grid.json
+python -m scripts.run_experiment build-memory NP --validation-split --artifacts PaperArtifacts/tuning
+python -m scripts.run_experiment run NP --method memcast --grid grid.json \
+  --artifacts PaperArtifacts/tuning --output PaperResults/NP/memcast
+~~~
+
+Tuning uses the chronological train/validation/test split of 6:2:2 for long-term forecasts and 7:1:2 for short-term forecasts. Both validation and test forecasts use the training-only memory for that protocol. The runner selects the grid option by validation MSE, records the selection, and uses the same settings for all test runs. Validation for MemPro requires `val_history.npy` and `val_pred.npy` aligned to its validation origins. The test set defaults to three independent runs. Each run has its own trajectory and metrics files. The summary reports original-scale MSE and MAE as means and sample standard deviations.
+
+### Run the ablations
+
+| Experiment | Flag |
+| --- | --- |
+| MemPro fixed retrieval | `--fixed-retrieval` passes an empty question set to every retrieval round |
+| Evidence removal | `--without pattern prior context wisdom law` accepts the sources to remove |
+| MemPro retrieval order | `--retrieval-order context-first`, `wisdom-first`, or `reverse` |
+| MemCast confidence adaptation | `--no-confidence-adaptation` |
+| MemCast trajectory aggregation | `--aggregation mean` or `--aggregation single` |
+| MemCast input context | `--input-context static`, `dynamic`, or `none` |
+| Retrieval volume, trajectory sampling, and LLM backbone | `--k`, `--trajectories`, `--temperature`, and `--llm-model` |
+
+Use the validation-selected settings for the corresponding test ablations. The MemPro trace stores the base rank score and question bonus separately. This implementation uses cosine similarity plus confidence for the base score and maximum positive question-to-entry similarity for the bonus. The MemCast defaults are a cosine weight of 0.5, a DTW scale of 1.0, an MA window of 24, and a training-error quantile of 0.4 when constructing memory. These parameters are explicit in the memory manifest or run settings.
+
+Use separate output paths for separate methods, datasets, and variants. External baseline training and the archived ETTh1 case require their original implementation and input artifacts.
+
+## Legacy entry points
 
 MemCast builds a memory of historical time series patterns and forecasting experience. The default entry points now use a single progressive trajectory: a numerical base forecast, three retrieval-and-state-update stages, and executable law verification with at most one repair. The evaluation code reads the saved trajectory and computes errors against the observed target.
 

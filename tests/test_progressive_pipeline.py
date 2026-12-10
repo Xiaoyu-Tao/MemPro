@@ -137,7 +137,7 @@ class PipelineTests(unittest.TestCase):
         self.assertTrue(rounds[0]["retrieved_evidence"])
         self.assertTrue(rounds[1]["retrieved_evidence"])
         self.assertEqual(rounds[2]["retrieved_evidence"][0]["type"], "failure")
-        self.assertEqual([len(batch) for batch in calls], [7, 1, 1])
+        self.assertEqual([len(batch) for batch in calls], [21, 2, 2])
         self.assertTrue((self.root / "Memory/progressive/EPF/NP/db_OT_24_4.json").exists())
 
     def test_etth_uses_past_load_without_future_observations(self):

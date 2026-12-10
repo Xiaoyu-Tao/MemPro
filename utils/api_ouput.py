@@ -10,7 +10,7 @@ def _api_base_url():
 
 
 def _reasoner_model():
-    return os.getenv("DEEPSEEK_REASONER_MODEL", "deepseek-v4-flash")
+    return os.getenv("DEEPSEEK_REASONER_MODEL", "gpt-5")
 
 
 def _chat_model():
@@ -51,15 +51,16 @@ def _collect_stream(response):
 
 
 class deepseek_api_output(nn.Module):
-    def __init__(self,api_key='',temperature=0.6,top_p=0.7):
+    def __init__(self, api_key='', temperature=0.6, top_p=0.7, model_id=None):
         super(deepseek_api_output, self).__init__()
         self.client = OpenAI(base_url=_api_base_url(), api_key=api_key)
         self.temperature = temperature
         self.top_p = top_p
+        self.model_id = model_id or _reasoner_model()
     
     def forward(self, content):
         response = self.client.chat.completions.create(
-            model=_reasoner_model(),
+            model=self.model_id,
             messages=[
                 {"role": "system", "content": "You are a helpful assistant"},
                 {"role": "user", "content": content},],stream=True,

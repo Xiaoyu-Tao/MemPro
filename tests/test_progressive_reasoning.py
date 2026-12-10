@@ -100,7 +100,7 @@ class ProgressiveReasoningTests(unittest.TestCase):
         self.assertTrue(result["verification"]["passed"])
         self.assertFalse(result["verification"]["repair_attempted"])
         self.assertIsNone(rounds[3]["model_response"])
-        self.assertEqual(len(rounds[3]["retrieved_evidence"]), 2)
+        self.assertEqual(rounds[3]["retrieved_evidence"], [])
         # Stored stage states do not alias one another or the final state.
         result["final_state"]["forecast"][0] = 99
         self.assertEqual(rounds[2]["output_state"]["forecast"], [2, 3.5])

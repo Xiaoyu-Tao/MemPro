@@ -12,7 +12,20 @@ import re
 from typing import Any, Dict, List
 
 
-PIPELINE_VERSION = "progressive_v1"
+PIPELINE_VERSION = "progressive_v2"
+STAGE_SOURCES = {
+    "prior_pattern": ("prior", "pattern"),
+    "context": ("context",),
+    "wisdom": ("wisdom",),
+    "law": ("law",),
+}
+SOURCE_NAMES = frozenset(source for sources in STAGE_SOURCES.values() for source in sources)
+RETRIEVAL_ORDERS = {
+    "progressive": ("prior_pattern", "context", "wisdom", "law"),
+    "context-first": ("context", "prior_pattern", "wisdom", "law"),
+    "wisdom-first": ("wisdom", "prior_pattern", "context", "law"),
+    "reverse": ("law", "wisdom", "context", "prior_pattern"),
+}
 
 
 def _forecast(values, horizon):
@@ -210,86 +223,114 @@ def _update(model, base_prompt, base_forecast, state, evidence, stage, horizon, 
     return updated, reasoning, response, error
 
 
-def run_progressive_reasoning(*, model, base_forecast, base_prompt, memory, sample, top_k=3):
-    """Run one candidate trajectory with three model updates and at most one repair."""
+def _retrieve(memory, source, sample, questions, k, query):
+    if hasattr(memory, "retrieve"):
+        return memory.retrieve(source, sample, questions, k)
+    # Keep support for older injected memory backends with one method per source.
+    if source in {"pattern", "prior"}:
+        return getattr(memory, f"search_{source}")(sample, k)
+    if source == "law":
+        return list(memory.select_laws(sample, {"concerns": list(questions)}))[:k]
+    return getattr(memory, f"search_{source}")(query, k)
+
+
+def run_progressive_reasoning(
+    *, model, base_forecast, base_prompt, memory, sample, top_k=3,
+    fixed_retrieval=False, disabled_sources=(), retrieval_order="progressive",
+):
+    """Update the prediction state once per stage with a fixed per-source budget."""
     horizon = sample["pred_window"]
     if isinstance(horizon, bool) or not isinstance(horizon, int) or horizon <= 0:
         raise ValueError("pred_window must be a positive integer")
     if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k <= 0:
         raise ValueError("top_k must be a positive integer")
+    if retrieval_order not in RETRIEVAL_ORDERS:
+        raise ValueError(f"Unknown retrieval order: {retrieval_order}")
+    disabled = set(disabled_sources)
+    if disabled - SOURCE_NAMES:
+        raise ValueError(f"Unknown evidence sources: {sorted(disabled - SOURCE_NAMES)}")
     history = list(sample.get("history", []))
     if not history:
         raise ValueError("history must not be empty")
     _forecast(history, len(history))
     base = _forecast(list(base_forecast), horizon)
     state = {
+        "base_forecast": list(base),
         "forecast": list(base),
-        "adjustment": "Initialized from the base forecaster; no memory adjustment yet.",
+        "adjustment": "",
         "context_summary": sample.get("context_summary", ""),
-        "concerns": ["External conditions and prior forecasting lessons have not yet been checked."],
+        "concerns": [],
+        "evidence": [],
+        "retrieval_cues": [],
     }
     initial_state = copy.deepcopy(state)
     rounds: List[Dict[str, Any]] = []
     errors = []
-    for round_idx, stage in enumerate(("prior_pattern", "context", "wisdom"), start=1):
-        if stage == "prior_pattern":
-            evidence = memory.search_prior(sample, top_k) + memory.search_pattern(sample, top_k)
-            query = {"history": list(sample["history"]), "scope": _scope(sample)}
-            tools = ["prior", "pattern"]
-        elif stage == "context":
-            query = build_context_query(sample, state)
-            evidence = memory.search_context(query, top_k)
-            tools = ["context"]
-        else:
-            query = build_wisdom_query(sample, state)
-            evidence = memory.search_wisdom(query, top_k)
-            tools = ["wisdom"]
+    laws = []
+    verification = {}
+    for round_idx, stage in enumerate(RETRIEVAL_ORDERS[retrieval_order], start=1):
+        questions = [] if fixed_retrieval else state["concerns"]
+        query = {"scope": _scope(sample), "history": history, "questions": list(questions)}
+        active_sources = [source for source in STAGE_SOURCES[stage] if source not in disabled]
+        evidence = []
+        for source in active_sources:
+            legacy_query = query
+            if not hasattr(memory, "retrieve") and source in {"context", "wisdom"}:
+                legacy_state = dict(state, concerns=questions)
+                builder = build_context_query if source == "context" else build_wisdom_query
+                legacy_query = builder(sample, legacy_state)
+                query["legacy_text"] = legacy_query
+            evidence.extend(_retrieve(memory, source, sample, questions, top_k, legacy_query))
+
         previous = copy.deepcopy(state)
-        state, reasoning, response, error = _update(
-            model, base_prompt, base, state, evidence, stage, horizon,
-        )
+        reasoning = response = error = None
+        if stage == "law":
+            laws = evidence
+            violations_before = verify_forecast(state["forecast"], laws, sample)
+            if violations_before:
+                state, reasoning, response, error = _update(
+                    model, base_prompt, base, state, laws, stage, horizon, violations_before,
+                )
+            violations = verify_forecast(state["forecast"], laws, sample)
+            verification = {
+                "passed": not violations,
+                "violations_before_repair": violations_before,
+                "violations": violations,
+                "repair_attempted": bool(violations_before),
+                "repair_error": error,
+            }
+        else:
+            state, reasoning, response, error = _update(
+                model, base_prompt, base, state, evidence, stage, horizon,
+            )
         if error:
             errors.append({"stage": stage, "error": error})
-        rounds.append({
-            "round": round_idx, "stage": stage, "query_type": stage, "finalize": False,
-            "memory_tools": tools, "retrieval_query": query, "retrieved_evidence": evidence,
-            "input_state": previous, "output_state": copy.deepcopy(state),
-            "reasoning": state["adjustment"], "model_reasoning": reasoning,
-            "model_response": response, "update_error": error,
-        })
-
-    laws = list(memory.select_laws(sample, copy.deepcopy(state)))
-    kinds = {law.get("kind") for law in laws}
-    if "length" not in kinds:
-        laws.append({"id": "length", "kind": "length", "value": horizon})
-    if "finite" not in kinds:
-        laws.append({"id": "finite", "kind": "finite"})
-    violations_before = verify_forecast(state["forecast"], laws, sample)
-    previous = copy.deepcopy(state)
-    reasoning = response = error = None
-    if violations_before:
-        state, reasoning, response, error = _update(
-            model, base_prompt, base, state, laws, "law", horizon, violations_before,
+        state.update(
+            base_forecast=list(base),
+            evidence=evidence,
+            retrieval_cues=[
+                {key: entry[key] for key in (
+                    "id", "similarity", "confidence", "base_score", "question_bonus", "retrieval_score",
+                ) if key in entry}
+                for entry in evidence
+            ],
         )
-        if error:
-            errors.append({"stage": "law", "error": error})
-    violations = verify_forecast(state["forecast"], laws, sample)
-    verification = {
-        "passed": not violations,
-        "violations_before_repair": violations_before,
-        "violations": violations,
-        "repair_attempted": bool(violations_before),
-        "repair_error": error,
-    }
-    rounds.append({
-        "round": 4, "stage": "law", "query_type": "law", "finalize": True,
-        "memory_tools": ["law"],
-        "retrieval_query": {"scope": _scope(sample), "forecast": previous["forecast"]},
-        "retrieved_evidence": laws, "input_state": previous, "output_state": copy.deepcopy(state),
-        "reasoning": "Verified executable laws." if not violations_before else state["adjustment"],
-        "model_reasoning": reasoning, "model_response": response, "update_error": error,
-        "verification": verification,
-    })
+        step = {
+            "round": round_idx, "stage": stage, "query_type": stage,
+            "finalize": round_idx == 4, "memory_tools": active_sources,
+            "retrieval_query": query, "retrieved_evidence": evidence,
+            "input_state": previous, "output_state": copy.deepcopy(state),
+            "reasoning": (state["adjustment"] if stage != "law" or verification["repair_attempted"]
+                          else "Verified forecast and applicable laws."),
+            "model_reasoning": reasoning, "model_response": response, "update_error": error,
+        }
+        if stage == "law":
+            step["verification"] = dict(verification)
+        rounds.append(step)
+
+    if RETRIEVAL_ORDERS[retrieval_order][-1] != "law":
+        violations = verify_forecast(state["forecast"], laws, sample)
+        verification.update(passed=not violations, violations=violations)
     return {
         "pipeline_version": PIPELINE_VERSION,
         "base_forecast": base,
